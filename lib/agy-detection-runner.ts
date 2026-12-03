@@ -10,6 +10,7 @@
  * 6. Dual Ingestion to `detections` and `detection_mdo_records` with zero hardcoded site/type literals.
  */
 import { v4 as uuidv4 } from 'uuid';
+import PQueue from 'p-queue';
 import path from 'path';
 import fs from 'fs';
 import db from '@/lib/db';
@@ -17,7 +18,8 @@ import { getFile, saveFile } from '@/lib/storage';
 import { renderPageToPng } from '@/lib/pdf-render';
 import { env } from '@/lib/env';
 import { getTuning } from '@/lib/tuning';
-import { runAntigravityHeadless } from '@/lib/antigravity-headless-client';
+import { getAiConfig } from '@/lib/ai-config';
+import { runAntigravityHeadless, resolveValidAgyModel } from '@/lib/antigravity-headless-client';
 import {
   buildRegions,
   gridForAspect,
@@ -233,7 +235,19 @@ async function buildJobVisualLegendSheet(
   return sheetDiskPath.replace(/\\/g, '/');
 }
 
-export async function runAgyDetectionJob(jobId: string): Promise<void> {
+export async function runAgyDetectionJob(
+  jobId: string,
+  opts?: {
+    customRegions?: Array<{
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      page?: number;
+      label?: string;
+    }>;
+  },
+): Promise<void> {
   console.log(`[agy-runner] Starting job ${jobId}...`);
 
   try {
@@ -278,8 +292,16 @@ export async function runAgyDetectionJob(jobId: string): Promise<void> {
     // 3. Load PDF buffer
     const pdfBuffer = await getFile(filePath);
 
-    // 4. Load runtime tuning + legend symbols & build compact prompt + visual reference sheet
-    const tuning = await getTuning();
+    // 4. Load runtime tuning, AI model/effort & legend symbols
+    const tuning = await getTuning({ force: true });
+    const aiCfg = await getAiConfig({ force: true });
+    const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
+    const activeEffort = aiCfg.effort || env.AGY_DETECTION_EFFORT;
+    const regionConcurrency = Math.max(1, Math.min(6, Math.round(tuning.regions.concurrency || env.AGY_REGION_CONCURRENCY)));
+    console.log(
+      `[agy-runner] Runtime config: model=${activeModel || 'cli-default'}, effort=${activeEffort}, regionConcurrency=${regionConcurrency}`,
+    );
+
     const legendIds: string[] = Array.from(
       new Set([
         ...(Array.isArray(job.legend_ids) ? job.legend_ids : []),
@@ -330,50 +352,72 @@ export async function runAgyDetectionJob(jobId: string): Promise<void> {
       );
       const documentPageId = pageRow.rows[0]?.id || pageRowId;
 
+      const customPageBoxes = (opts?.customRegions ?? []).filter(
+        (box) => (box.page ?? 1) === page,
+      );
+      const isCustomRegionMode = (opts?.customRegions?.length ?? 0) > 0;
+      if (isCustomRegionMode && customPageBoxes.length === 0) {
+        continue;
+      }
+
       const grid =
         tuning.regions.cols > 0 && tuning.regions.rows > 0
           ? { cols: tuning.regions.cols, rows: tuning.regions.rows }
           : gridForAspect(rendered.width, rendered.height);
-      const regions: Region[] =
-        tuning.regions.mode === 'page'
+      const regions: Region[] = isCustomRegionMode
+        ? customPageBoxes.map((box, idx) => {
+            const x = Math.max(0, Math.min(0.99, box.x / 1000));
+            const y = Math.max(0, Math.min(0.99, box.y / 1000));
+            const w = Math.max(0.01, Math.min(1 - x, box.width / 1000));
+            const h = Math.max(0.01, Math.min(1 - y, box.height / 1000));
+            return {
+              label: box.label || `screenshot ${idx + 1}/${customPageBoxes.length}`,
+              x,
+              y,
+              w,
+              h,
+              index: idx,
+            };
+          })
+        : tuning.regions.mode === 'page'
           ? buildRegions(1, 1, 0)
           : buildRegions(grid.cols, grid.rows, tuning.regions.overlap);
 
       console.log(
-        `[agy-runner] Page ${page} (${rendered.width}x${rendered.height}px): Splitting into ${regions.length} crops (${grid.cols}x${grid.rows}, overlap=${tuning.regions.overlap})...`,
+        isCustomRegionMode
+          ? `[agy-runner] Page ${page} (${rendered.width}x${rendered.height}px): Region-Screenshot mode (${regions.length} user boxes, concurrency=${regionConcurrency})...`
+          : `[agy-runner] Page ${page} (${rendered.width}x${rendered.height}px): Splitting into ${regions.length} crops (${grid.cols}x${grid.rows}, overlap=${tuning.regions.overlap}, concurrency=${regionConcurrency})...`,
       );
 
-      const pageCandidates: NormalizedCandidate[] = [];
+      const regionCandidates: NormalizedCandidate[][] = Array.from({ length: regions.length }, () => []);
+      const regionQueue = new PQueue({ concurrency: regionConcurrency });
+      let completedRegions = 0;
 
-      for (let rIdx = 0; rIdx < regions.length; rIdx++) {
-        const region = regions[rIdx];
-        const cropped = await cropRegionToBuffer(rendered.png, region, {
-          minWidth: tuning.regions.cropMinWidth,
-          maxWidth: tuning.regions.cropMaxWidth,
-        });
-        if (!cropped) {
-          console.warn(`[agy-runner] Page ${page} | Region ${rIdx + 1}/${regions.length} skipped (empty crop)`);
-          continue;
-        }
+      const regionTasks = regions.map((region, rIdx) =>
+        regionQueue.add(async () => {
+          const cropped = await cropRegionToBuffer(rendered.png, region, {
+            minWidth: tuning.regions.cropMinWidth,
+            maxWidth: tuning.regions.cropMaxWidth,
+          });
+          if (!cropped) {
+            completedRegions += 1;
+            console.warn(`[agy-runner] Page ${page} | Region ${rIdx + 1}/${regions.length} skipped (empty crop)`);
+            return;
+          }
 
-        const regionImageName = `page-${page}-region-${rIdx}.png`;
-        const regionImageDiskPath = path.resolve(jobDir, regionImageName);
-        fs.writeFileSync(regionImageDiskPath, cropped.buffer);
+          const regionImageName = `page-${page}-region-${rIdx}.png`;
+          const regionImageDiskPath = path.resolve(jobDir, regionImageName);
+          fs.writeFileSync(regionImageDiskPath, cropped.buffer);
 
-        const regionJsonName = `detections-page-${page}-region-${rIdx}.json`;
-        const regionJsonDiskPath = path.resolve(jobDir, regionJsonName);
-        const normalizedJsonPath = regionJsonDiskPath.replace(/\\/g, '/');
+          const regionJsonName = `detections-page-${page}-region-${rIdx}.json`;
+          const regionJsonDiskPath = path.resolve(jobDir, regionJsonName);
+          const normalizedJsonPath = regionJsonDiskPath.replace(/\\/g, '/');
 
-        console.log(
-          `[agy-runner] Page ${page} | Region ${rIdx + 1}/${regions.length} (${region.label}, ${cropped.width}x${cropped.height}px) -> ${regionImageDiskPath}`,
-        );
+          console.log(
+            `[agy-runner] Page ${page} | Region ${rIdx + 1}/${regions.length} (${region.label}, ${cropped.width}x${cropped.height}px) -> ${regionImageDiskPath}`,
+          );
 
-        const overallProgress = Math.round(
-          10 + ((page - 1) / totalPages) * 75 + ((rIdx + 1) / regions.length) * (75 / totalPages),
-        );
-        await db.query("UPDATE detection_jobs SET progress_pct=$1 WHERE id=$2", [overallProgress, jobId]);
-
-        const prompt = `Use your read_file tool to inspect the P&ID crop image:
+          const prompt = `Use your read_file tool to inspect the P&ID crop image:
 "${regionImageDiskPath.replace(/\\/g, '/')}"${visualSheetHint}
 
 Analyze region (${region.label}) of "${filename}" (Page ${page}). Extract EVERY real physical asset below (ignore random drafting lines/border grid ticks):
@@ -398,119 +442,173 @@ Schema:
 
 Then reply "REGION_SAVED".`;
 
-        const agyRes = await runAntigravityHeadless({
-          prompt,
-          effort: env.AGY_DETECTION_EFFORT,
-          timeoutMs: 240_000,
-          logLabel: `detection-p${page}-r${rIdx}`,
-        });
-
-        console.log(`[agy-runner] Region ${rIdx} completed in ${agyRes.durationSeconds.toFixed(1)}s (Status: ${agyRes.status})`);
-
-        let rawItems: RawDetectedItem[] = [];
-        if (fs.existsSync(regionJsonDiskPath)) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(regionJsonDiskPath, 'utf-8'));
-            if (Array.isArray(parsed.detections)) {
-              rawItems = parsed.detections;
-              console.log(`[agy-runner] Loaded ${rawItems.length} items from disk: ${regionJsonName}`);
-            }
-          } catch (fileParseErr) {
-            console.warn(`[agy-runner] Failed to parse disk JSON ${regionJsonName}:`, fileParseErr);
-          }
-        }
-
-        if (rawItems.length === 0 && agyRes.parsedJson && typeof agyRes.parsedJson === 'object') {
-          const obj = agyRes.parsedJson as { detections?: RawDetectedItem[] };
-          if (Array.isArray(obj.detections)) {
-            rawItems = obj.detections;
-          }
-        }
-
-        if (rawItems.length === 0) {
-          const match = agyRes.rawResponse.match(/\{[\s\S]*"detections"[\s\S]*\}/);
-          if (match) {
-            try {
-              const rawObj = JSON.parse(match[0]);
-              if (Array.isArray(rawObj.detections)) rawItems = rawObj.detections;
-            } catch {}
-          }
-        }
-
-        for (const item of rawItems) {
-          const rawType = (item.asset_type || item.type || 'other').trim();
-          const cleanTag = normalizeAssetTag(item.asset_tag ?? item.tag);
-          const rawDesc = (item.description || item.desc || '').trim() || `${rawType}${cleanTag ? ` ${cleanTag}` : ''}`;
-
-          const rawSymRef = item.legend_symbol_id ? String(item.legend_symbol_id).trim() : null;
-          const resolvedLegendSymbolId = rawSymRef
-            ? aliasToId.get(rawSymRef.toUpperCase()) ?? rawSymRef
-            : null;
-
-          let localBbox: BBox1000 = { x: 0, y: 0, width: 30, height: 30 };
-          const b = item.bbox || item.box;
-          if (b) {
-            if (Array.isArray(b)) {
-              localBbox = {
-                y: Number(b[0]) || 0,
-                x: Number(b[1]) || 0,
-                height: Number(b[2]) || 30,
-                width: Number(b[3]) || 30,
-              };
-            } else if (typeof b === 'object') {
-              localBbox = {
-                x: Number(b.x) || 0,
-                y: Number(b.y) || 0,
-                width: Number(b.width) || 30,
-                height: Number(b.height) || 30,
-              };
-            }
-          }
-
-          const globalBbox = mapRegionBboxToPage(localBbox, region);
-
-          const binding = bindDetectionToLegend(
-            {
-              assetTag: cleanTag,
-              assetType: rawType,
-              description: rawDesc,
-              legendSymbolId: resolvedLegendSymbolId,
-            },
-            legendSymbols,
-          );
-          const naming = resolveCanonicalNaming(
-            { assetTag: cleanTag, assetType: rawType, description: rawDesc },
-            binding,
-            suggestAbbreviation,
-          );
-
-          pageCandidates.push({
-            tempId: uuidv4(),
-            assetTag: naming.assetTag,
-            assetType: naming.assetType,
-            shortType: naming.shortType,
-            equipmentName: naming.equipmentName,
-            legendId: naming.legendId,
-            legendSymbolId: naming.legendSymbolId,
-            bindMethod: binding?.matchMethod ?? null,
-            equipmentClass: item.equipment_class || 'Piping Component',
-            description: rawDesc,
-            service: item.service || null,
-            size: item.size || null,
-            fromRef: item.from_ref || null,
-            toRef: item.to_ref || null,
-            ofOrAtRef: item.of_or_at_ref || null,
-            mainEquipment: item.main_equipment || null,
-            globalBbox,
-            confidence: Number(item.confidence || item.conf) || 0.88,
-            regionIndex: rIdx,
+          const agyRes = await runAntigravityHeadless({
+            prompt,
+            model: activeModel,
+            effort: activeEffort,
+            timeoutMs: 240_000,
+            logLabel: `detection-p${page}-r${rIdx}`,
           });
-        }
-      }
+
+          completedRegions += 1;
+          const overallProgress = Math.round(
+            10 + ((page - 1) / totalPages) * 75 + (completedRegions / regions.length) * (75 / totalPages),
+          );
+          await db.query("UPDATE detection_jobs SET progress_pct=$1 WHERE id=$2", [overallProgress, jobId]);
+
+          console.log(`[agy-runner] Region ${rIdx} completed in ${agyRes.durationSeconds.toFixed(1)}s (Status: ${agyRes.status})`);
+
+          let rawItems: RawDetectedItem[] = [];
+          if (fs.existsSync(regionJsonDiskPath)) {
+            try {
+              const parsed = JSON.parse(fs.readFileSync(regionJsonDiskPath, 'utf-8'));
+              if (Array.isArray(parsed.detections)) {
+                rawItems = parsed.detections;
+                console.log(`[agy-runner] Loaded ${rawItems.length} items from disk: ${regionJsonName}`);
+              }
+            } catch (fileParseErr) {
+              console.warn(`[agy-runner] Failed to parse disk JSON ${regionJsonName}:`, fileParseErr);
+            }
+          }
+
+          if (rawItems.length === 0 && agyRes.parsedJson && typeof agyRes.parsedJson === 'object') {
+            const obj = agyRes.parsedJson as { detections?: RawDetectedItem[] };
+            if (Array.isArray(obj.detections)) {
+              rawItems = obj.detections;
+            }
+          }
+
+          if (rawItems.length === 0) {
+            const match = agyRes.rawResponse.match(/\{[\s\S]*"detections"[\s\S]*\}/);
+            if (match) {
+              try {
+                const rawObj = JSON.parse(match[0]);
+                if (Array.isArray(rawObj.detections)) rawItems = rawObj.detections;
+              } catch {}
+            }
+          }
+
+          for (const item of rawItems) {
+            const rawType = (item.asset_type || item.type || 'other').trim();
+            const cleanTag = normalizeAssetTag(item.asset_tag ?? item.tag);
+            const rawDesc = (item.description || item.desc || '').trim() || `${rawType}${cleanTag ? ` ${cleanTag}` : ''}`;
+
+            const rawSymRef = item.legend_symbol_id ? String(item.legend_symbol_id).trim() : null;
+            const resolvedLegendSymbolId = rawSymRef
+              ? aliasToId.get(rawSymRef.toUpperCase()) ?? rawSymRef
+              : null;
+
+            let localBbox: BBox1000 = { x: 0, y: 0, width: 30, height: 30 };
+            const b = item.bbox || item.box;
+            if (b) {
+              if (Array.isArray(b)) {
+                localBbox = {
+                  y: Number(b[0]) || 0,
+                  x: Number(b[1]) || 0,
+                  height: Number(b[2]) || 30,
+                  width: Number(b[3]) || 30,
+                };
+              } else if (typeof b === 'object') {
+                localBbox = {
+                  x: Number(b.x) || 0,
+                  y: Number(b.y) || 0,
+                  width: Number(b.width) || 30,
+                  height: Number(b.height) || 30,
+                };
+              }
+            }
+
+            const globalBbox = mapRegionBboxToPage(localBbox, region);
+
+            const binding = bindDetectionToLegend(
+              {
+                assetTag: cleanTag,
+                assetType: rawType,
+                description: rawDesc,
+                legendSymbolId: resolvedLegendSymbolId,
+              },
+              legendSymbols,
+            );
+            const naming = resolveCanonicalNaming(
+              { assetTag: cleanTag, assetType: rawType, description: rawDesc },
+              binding,
+              suggestAbbreviation,
+            );
+
+            regionCandidates[rIdx].push({
+              tempId: uuidv4(),
+              assetTag: naming.assetTag,
+              assetType: naming.assetType,
+              shortType: naming.shortType,
+              equipmentName: naming.equipmentName,
+              legendId: naming.legendId,
+              legendSymbolId: naming.legendSymbolId,
+              bindMethod: binding?.matchMethod ?? null,
+              equipmentClass: item.equipment_class || 'Piping Component',
+              description: rawDesc,
+              service: item.service || null,
+              size: item.size || null,
+              fromRef: item.from_ref || null,
+              toRef: item.to_ref || null,
+              ofOrAtRef: item.of_or_at_ref || null,
+              mainEquipment: item.main_equipment || null,
+              globalBbox,
+              confidence: Number(item.confidence || item.conf) || 0.88,
+              regionIndex: rIdx,
+            });
+          }
+        }),
+      );
+
+      await Promise.all(regionTasks);
+      const pageCandidates: NormalizedCandidate[] = regionCandidates.flat();
 
       console.log(`[agy-runner] Page ${page}: Total raw candidates across all regions: ${pageCandidates.length}`);
 
       // Spatial, cross-tile & canonical alphanumeric deduplication
+      // In Region-Screenshot mode, preserve existing DB rows by seeding them with APPROVED rank priority
+      // so new screenshot detections do not duplicate assets already present on the page.
+      const existingDuplicateRows: DuplicateRow[] = [];
+      if (isCustomRegionMode) {
+        const existingRes = await db.query<{
+          id: string;
+          asset_tag: string | null;
+          asset_type: string | null;
+          confidence: number | null;
+          legend_symbol_id: string | null;
+          bbox_x: number | null;
+          bbox_y: number | null;
+          bbox_w: number | null;
+          bbox_h: number | null;
+        }>(
+          `SELECT id, asset_tag, asset_type, confidence, legend_symbol_id, bbox_x, bbox_y, bbox_w, bbox_h
+           FROM detections
+           WHERE document_id = $1
+             AND COALESCE(pid_page, 1) = $2
+             AND COALESCE(review_status, 'PENDING') <> 'REJECTED'`,
+          [documentId, page],
+        );
+        for (const row of existingRes.rows) {
+          if (row.bbox_x == null || row.bbox_y == null) continue;
+          existingDuplicateRows.push({
+            id: row.id,
+            assetTag: row.asset_tag,
+            assetType: row.asset_type || 'other',
+            confidence: row.confidence ?? 0.9,
+            reviewStatus: 'APPROVED',
+            page,
+            regionIndex: -1,
+            legendBound: Boolean(row.legend_symbol_id),
+            bbox: {
+              x: row.bbox_x,
+              y: row.bbox_y,
+              width: row.bbox_w ?? 25,
+              height: row.bbox_h ?? 25,
+            },
+          });
+        }
+      }
+
       const duplicateInputRows: DuplicateRow[] = pageCandidates.map((c) => ({
         id: c.tempId,
         assetTag: c.assetTag,
@@ -527,7 +625,7 @@ Then reply "REGION_SAVED".`;
         },
       }));
 
-      const dupeResult = findDuplicates(duplicateInputRows, {
+      const dupeResult = findDuplicates([...existingDuplicateRows, ...duplicateInputRows], {
         ...DEFAULT_DUPLICATE_CONFIG,
         tagIou: tuning.regions.dedupeIou,
         strongIou: Math.max(tuning.regions.dedupeIou, 0.55),

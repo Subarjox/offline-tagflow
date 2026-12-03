@@ -27,6 +27,7 @@ export interface GenerationTuning {
 }
 
 export interface ModelTuning {
+  agyEffort: 'low' | 'medium' | 'high' | 'xhigh';
   preferred: string[];
   jsonIncompatible: Set<string>;
   listTimeoutMs: number;
@@ -50,6 +51,7 @@ export interface RegionTuning {
   rows: number;
   overlap: number;
   catchup: boolean;
+  concurrency: number;
   dedupeIou: number;
   delayMs: number;
   cropMinWidth: number;
@@ -322,6 +324,10 @@ export function buildTuning(overrides?: TuningOverrides | null): Tuning {
       },
     },
     model: {
+      agyEffort:
+        m.agyEffort === 'low' || m.agyEffort === 'medium' || m.agyEffort === 'high' || m.agyEffort === 'xhigh'
+          ? m.agyEffort
+          : env.AGY_DETECTION_EFFORT,
       preferred: strList(m.preferred, csv(env.GEMINI_PREFERRED_MODELS)),
       jsonIncompatible: new Set(
         strList(m.jsonIncompatible, csv(env.GEMINI_JSON_INCOMPATIBLE_MODELS)).map((s) => s.toLowerCase()),
@@ -346,6 +352,7 @@ export function buildTuning(overrides?: TuningOverrides | null): Tuning {
       rows: num(r.rows, env.DETECTION_REGION_ROWS),
       overlap: num(r.overlap, env.DETECTION_REGION_OVERLAP),
       catchup: bool(r.catchup, env.DETECTION_REGION_CATCHUP === 'true'),
+      concurrency: Math.max(1, Math.min(6, Math.round(num(r.concurrency, env.AGY_REGION_CONCURRENCY)))),
       dedupeIou: num(r.dedupeIou, env.DETECTION_REGION_DEDUPE_IOU),
       delayMs: num(r.delayMs, env.DETECTION_REGION_DELAY_MS),
       cropMinWidth: num(r.cropMinWidth, env.DETECTION_CROP_MIN_WIDTH),

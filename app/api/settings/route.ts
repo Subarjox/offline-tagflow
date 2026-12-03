@@ -34,6 +34,7 @@ export async function GET() {
       openai_model: row?.openai_model || env.OPENAI_MODEL,
       openai_base_url: row?.openai_base_url || env.OPENAI_BASE_URL || '',
       anthropic_model: row?.anthropic_model || env.ANTHROPIC_MODEL,
+      effort: tuning.model.agyEffort,
       // Masked or indicator for keys
       has_gemini_key: Boolean(row?.gemini_api_key || env.GEMINI_API_KEY),
       has_openai_key: Boolean(row?.openai_api_key || env.OPENAI_API_KEY),
@@ -75,17 +76,19 @@ function isMissingTuningColumn(err: unknown): boolean {
 
 /** Env-only view of settings, used when the tuning column is not present yet. */
 async function envOnlySettings(): Promise<Record<string, unknown>> {
+  const tuning = await getTuning();
   return {
     ai_provider: env.AI_PROVIDER,
     gemini_model: env.GEMINI_MODEL,
     deepseek_model: env.DEEPSEEK_MODEL,
     openai_model: env.OPENAI_MODEL,
     anthropic_model: env.ANTHROPIC_MODEL,
+    effort: tuning.model.agyEffort,
     has_gemini_key: Boolean(env.GEMINI_API_KEY),
     has_openai_key: Boolean(env.OPENAI_API_KEY),
     has_anthropic_key: Boolean(env.ANTHROPIC_API_KEY),
     has_deepseek_key: Boolean(env.DEEPSEEK_API_KEY),
-    tuning: serializableTuning(await getTuning()),
+    tuning: serializableTuning(tuning),
     editable_groups: EDITABLE_GROUPS,
     tuning_overrides: {},
     tuning_column_missing: true,
@@ -124,6 +127,7 @@ export async function PUT(req: NextRequest) {
       openai_model,
       openai_base_url,
       anthropic_model,
+      effort,
       tuning,
     } = body;
 
@@ -132,7 +136,7 @@ export async function PUT(req: NextRequest) {
     let paramIdx = 1;
 
     if (ai_provider !== undefined) {
-      if (!['gemini', 'openai', 'anthropic', 'deepseek'].includes(ai_provider as string)) {
+      if (!['agy_headless', 'gemini', 'openai', 'anthropic', 'deepseek'].includes(ai_provider as string)) {
         return NextResponse.json({ error: 'Invalid provider' }, { status: 400 });
       }
       updates.push(`ai_provider = $${paramIdx++}`);
@@ -151,8 +155,13 @@ export async function PUT(req: NextRequest) {
     }
     if (anthropic_model) { updates.push(`anthropic_model = $${paramIdx++}`); values.push(anthropic_model as string); }
 
-    if (tuning !== undefined) {
-      if (tuning !== null && (typeof tuning !== 'object' || Array.isArray(tuning))) {
+    const validEffort =
+      typeof effort === 'string' && ['low', 'medium', 'high', 'xhigh'].includes(effort)
+        ? effort
+        : undefined;
+
+    if (tuning !== undefined || validEffort !== undefined) {
+      if (tuning !== undefined && tuning !== null && (typeof tuning !== 'object' || Array.isArray(tuning))) {
         return NextResponse.json({ error: 'tuning must be an object' }, { status: 400 });
       }
       // Merge so a partial save from one section never wipes another section's
@@ -165,6 +174,10 @@ export async function PUT(req: NextRequest) {
         const prev = (current[key] ?? {}) as Record<string, unknown>;
         const next = (incoming[key] ?? {}) as Record<string, unknown>;
         merged[key] = { ...prev, ...next } as never;
+      }
+      if (validEffort !== undefined) {
+        const prevModel = (merged.model ?? {}) as Record<string, unknown>;
+        merged.model = { ...prevModel, agyEffort: validEffort } as never;
       }
       updates.push(`tuning = $${paramIdx++}`);
       values.push(JSON.stringify(merged));
@@ -191,6 +204,7 @@ export async function PUT(req: NextRequest) {
       openai_model: row?.openai_model || env.OPENAI_MODEL,
       openai_base_url: row?.openai_base_url || env.OPENAI_BASE_URL || '',
       anthropic_model: row?.anthropic_model || env.ANTHROPIC_MODEL,
+      effort: tuningRes.model.agyEffort,
       has_gemini_key: Boolean(row?.gemini_api_key || env.GEMINI_API_KEY),
       has_openai_key: Boolean(row?.openai_api_key || env.OPENAI_API_KEY),
       has_anthropic_key: Boolean(row?.anthropic_api_key || env.ANTHROPIC_API_KEY),
@@ -205,6 +219,8 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }
+
+export { PUT as POST };
 
 /** Stored overrides only (not the merged result), for merge-on-save. */
 async function readStoredTuning(): Promise<TuningOverrides> {

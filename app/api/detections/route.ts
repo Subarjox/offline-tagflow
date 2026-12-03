@@ -9,7 +9,7 @@ export async function GET(request: NextRequest) {
     const reviewStatus = request.nextUrl.searchParams.get("review_status"); // review_status
     const q = request.nextUrl.searchParams.get("q");
     const page = Math.max(1, parseInt(request.nextUrl.searchParams.get("page") ?? "1", 10) || 1);
-    const limit = Math.min(500, Math.max(1, parseInt(request.nextUrl.searchParams.get("limit") ?? "50", 10) || 50));
+    const limit = Math.min(2000, Math.max(1, parseInt(request.nextUrl.searchParams.get("limit") ?? "50", 10) || 50));
     const offset = (page - 1) * limit;
 
     const conds: string[] = [];

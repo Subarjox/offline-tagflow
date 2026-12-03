@@ -20,6 +20,7 @@ import {
   Info,
 } from '@phosphor-icons/react';
 import { assembleMdoDescription, isInstrumentAsset } from '@/lib/mdo-description';
+import { toast } from '@/components/ui/Toast';
 
 interface Document {
   id: string;
@@ -201,9 +202,10 @@ function MdoContent() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to build MDO');
       await loadMdoRecords();
+      toast.success('Data MDO berhasil diperbarui');
     } catch (err) {
       console.error('[mdo] build enrichment failed:', err);
-      alert('Gagal membuat MDO: ' + (err instanceof Error ? err.message : String(err)));
+      toast.error('Gagal membuat MDO: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setEnriching(false);
       await loadMdoRecords(true);
@@ -213,31 +215,37 @@ function MdoContent() {
   // 4. Quick Approve / Reject single row
   const handleApprove = async (id: string) => {
     try {
-      await fetch(`/api/mdo/${id}`, {
+      const res = await fetch(`/api/mdo/${id}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'approve' }),
       });
+      if (!res.ok) throw new Error('Gagal menyetujui MDO');
       setRecords((prev) =>
         prev.map((r) => (r.id === id ? { ...r, approval_status: 'APPROVED', rejection_reason: null } : r))
       );
+      toast.success('Baris MDO disetujui');
     } catch (err) {
       console.error('[mdo] approve failed:', err);
+      toast.error('Gagal menyetujui baris MDO');
     }
   };
 
   const handleReject = async (id: string) => {
     try {
-      await fetch(`/api/mdo/${id}`, {
+      const res = await fetch(`/api/mdo/${id}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'reject' }),
       });
+      if (!res.ok) throw new Error('Gagal menolak MDO');
       setRecords((prev) =>
         prev.map((r) => (r.id === id ? { ...r, approval_status: 'REJECTED' } : r))
       );
+      toast.info('Baris MDO ditandai ditolak');
     } catch (err) {
       console.error('[mdo] reject failed:', err);
+      toast.error('Gagal menolak baris MDO');
     }
   };
 
@@ -251,8 +259,10 @@ function MdoContent() {
       });
       if (!res.ok) throw new Error('Approve all failed');
       setRecords((prev) => prev.map((r) => ({ ...r, approval_status: 'APPROVED' })));
+      toast.success('Semua baris MDO berhasil disetujui');
     } catch (err) {
       console.error('[mdo] approve all failed:', err);
+      toast.error('Gagal menyetujui semua MDO');
     } finally {
       setApprovingAll(false);
     }
@@ -357,9 +367,10 @@ function MdoContent() {
       );
 
       setEditingRecord(null);
+      toast.success('Perubahan MDO tersimpan');
     } catch (err) {
       console.error('[mdo] save edit failed:', err);
-      alert('Gagal menyimpan perubahan: ' + (err instanceof Error ? err.message : String(err)));
+      toast.error('Gagal menyimpan perubahan: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setEditSaving(false);
     }

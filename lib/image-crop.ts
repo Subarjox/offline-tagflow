@@ -61,16 +61,35 @@ export async function cropPageRegion(
     const padX = bbox.width * padFraction * scaleX;
     const padY = bbox.height * padFraction * scaleY;
 
-    const cx0 = Math.max(0, Math.floor(bbox.x * scaleX - padX));
-    const cy0 = Math.max(0, Math.floor(bbox.y * scaleY - padY));
-    const cx1 = Math.min(srcW, Math.ceil((bbox.x + bbox.width) * scaleX + padX));
-    const cy1 = Math.min(srcH, Math.ceil((bbox.y + bbox.height) * scaleY + padY));
+    let cx0 = Math.max(0, Math.floor(bbox.x * scaleX - padX));
+    let cy0 = Math.max(0, Math.floor(bbox.y * scaleY - padY));
+    let cx1 = Math.min(srcW, Math.ceil((bbox.x + bbox.width) * scaleX + padX));
+    let cy1 = Math.min(srcH, Math.ceil((bbox.y + bbox.height) * scaleY + padY));
+
+    if (cx1 - cx0 < 1 || cy1 - cy0 < 1) {
+      return null;
+    }
+
+    // Expand thin line/symbol crops (e.g. SKID OUTLINE with bbox_h=4) symmetrically
+    // around center so thumbnails stay at least 16x16px instead of returning null.
+    const MIN_CROP_DIM = 16;
+    if (cx1 - cx0 < MIN_CROP_DIM) {
+      const centerX = Math.round((cx0 + cx1) / 2);
+      cx0 = Math.max(0, centerX - Math.floor(MIN_CROP_DIM / 2));
+      cx1 = Math.min(srcW, cx0 + MIN_CROP_DIM);
+      cx0 = Math.max(0, cx1 - MIN_CROP_DIM);
+    }
+    if (cy1 - cy0 < MIN_CROP_DIM) {
+      const centerY = Math.round((cy0 + cy1) / 2);
+      cy0 = Math.max(0, centerY - Math.floor(MIN_CROP_DIM / 2));
+      cy1 = Math.min(srcH, cy0 + MIN_CROP_DIM);
+      cy0 = Math.max(0, cy1 - MIN_CROP_DIM);
+    }
 
     const cw = cx1 - cx0;
     const ch = cy1 - cy0;
 
-    // Guard: minimum 10x10 pixel crop
-    if (cw < 10 || ch < 10) {
+    if (cw < 2 || ch < 2) {
       return null;
     }
 

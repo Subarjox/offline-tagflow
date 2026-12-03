@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import { toast } from '@/components/ui/Toast';
 
 interface AgyModelItem {
   id: string;
@@ -22,6 +23,7 @@ type Tuning = Record<string, Record<string, unknown>>;
 interface SettingsResponse {
   ai_provider: string;
   gemini_model: string;
+  effort?: 'low' | 'medium' | 'high' | 'xhigh';
   tuning?: Tuning;
   tuning_overrides?: Tuning;
 }
@@ -164,22 +166,36 @@ export default function SettingsPage() {
   const [agyStatus, setAgyStatus] = useState<AgyStatusResponse | null>(null);
   const [checkingAgy, setCheckingAgy] = useState(false);
 
-  const [selectedModel, setSelectedModel] = useState('gemini-3.8-flash-high');
-  const [selectedEffort, setSelectedEffort] = useState<'low' | 'medium' | 'high' | 'xhigh'>('high');
+  const [selectedModel, setSelectedModel] = useState('');
+  const [staleModelNotice, setStaleModelNotice] = useState('');
 
   const [tuning, setTuning] = useState<Tuning | null>(null);
 
-  const checkAgy = async () => {
+  const pickPreferredModel = (models: AgyModelItem[], fallbackId?: string): string => {
+    if (fallbackId && models.some(m => m.id === fallbackId)) return fallbackId;
+    const mediumOrFlash = models.find(m => /medium|flash/i.test(m.id));
+    return (mediumOrFlash ?? models[0])?.id || '';
+  };
+
+  const checkAgy = async (): Promise<AgyStatusResponse | null> => {
     setCheckingAgy(true);
     try {
       const res = await fetch('/api/settings/agy-status');
       const data = await res.json() as AgyStatusResponse;
       setAgyStatus(data);
-      if (data.models.length > 0 && !selectedModel) {
-        setSelectedModel(data.selectedModel || data.models[0].id);
+      if (data.models.length > 0) {
+        setSelectedModel(prev => {
+          if (prev && data.models.some(m => m.id === prev)) {
+            setStaleModelNotice('');
+            return prev;
+          }
+          return pickPreferredModel(data.models, data.selectedModel);
+        });
       }
+      return data;
     } catch (e) {
       console.error('Failed to check AGY status', e);
+      return null;
     } finally {
       setCheckingAgy(false);
     }
@@ -188,12 +204,26 @@ export default function SettingsPage() {
   useEffect(() => {
     const load = async () => {
       try {
-        await checkAgy();
+        const statusData = await checkAgy();
         try {
           const res = await fetch('/api/settings');
           if (res.ok) {
             const data = await res.json() as SettingsResponse;
-            if (data.gemini_model) {
+            const availableModels = statusData?.models ?? [];
+            if (availableModels.length > 0) {
+              if (data.gemini_model && availableModels.some(m => m.id === data.gemini_model)) {
+                setSelectedModel(data.gemini_model);
+                setStaleModelNotice('');
+              } else {
+                const picked = pickPreferredModel(availableModels, statusData?.selectedModel);
+                setSelectedModel(picked);
+                if (data.gemini_model) {
+                  setStaleModelNotice(
+                    `Model tersimpan "${data.gemini_model}" tidak tersedia di akun OAuth ini; diarahkan ke "${picked}". Klik Simpan untuk mengunci pilihan.`,
+                  );
+                }
+              }
+            } else if (data.gemini_model) {
               setSelectedModel(data.gemini_model);
             }
             if (data.tuning) {
@@ -238,23 +268,28 @@ export default function SettingsPage() {
 
     try {
       const res = await fetch('/api/settings', {
-        method: 'POST',
+        method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ai_provider: 'agy_headless',
           gemini_model: selectedModel,
-          effort: selectedEffort,
           tuning: tuning ?? undefined,
         }),
       });
 
+      const payload = await res.json().catch(() => ({})) as { error?: string };
       if (!res.ok) {
-        throw new Error('Gagal menyimpan pengaturan');
+        throw new Error(payload.error || 'Gagal menyimpan pengaturan');
       }
 
-      setSuccess('Pengaturan berhasil disimpan. Model Antigravity aktif.');
+      const msg = `Pengaturan berhasil disimpan. Model "${selectedModel || 'CLI Default'}" aktif.`;
+      setStaleModelNotice('');
+      setSuccess(msg);
+      toast.success(msg);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Gagal menyimpan');
+      const errMsg = err instanceof Error ? err.message : 'Gagal menyimpan';
+      setError(errMsg);
+      toast.error(errMsg);
     } finally {
       setSaving(false);
     }
@@ -374,7 +409,10 @@ export default function SettingsPage() {
               <select
                 style={selectStyle}
                 value={selectedModel}
-                onChange={e => setSelectedModel(e.target.value)}
+                onChange={e => {
+                  setSelectedModel(e.target.value);
+                  setStaleModelNotice('');
+                }}
                 disabled={!agyStatus?.authenticated || (agyStatus?.models.length ?? 0) === 0}
               >
                 {agyStatus?.models && agyStatus.models.length > 0 ? (
@@ -384,42 +422,31 @@ export default function SettingsPage() {
                     </option>
                   ))
                 ) : (
-                  <>
-                    <option value="gemini-3.8-flash-high">Gemini 3.8 Flash (High)</option>
-                    <option value="gemini-3.8-flash-medium">Gemini 3.8 Flash (Medium)</option>
-                    <option value="claude-sonnet-4-6">Claude Sonnet 4.6 (Thinking)</option>
-                    <option value="gpt-oss-120b-medium">GPT-OSS 120B (Medium)</option>
-                  </>
+                  <option value={selectedModel || ''}>
+                    {selectedModel ? `${selectedModel} (Menunggu status AGY)` : 'Login agy CLI untuk memuat daftar model'}
+                  </option>
                 )}
               </select>
-              <p style={hintStyle}>Daftar model disinkronkan otomatis dari sesi Google OAuth CLI.</p>
+              <p style={hintStyle}>
+                {staleModelNotice || 'Daftar model disinkronkan otomatis dari sesi Google OAuth CLI.'}
+              </p>
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
-            <div>
-              <label style={labelStyle}>Reasoning Effort Level</label>
-              <select
-                style={selectStyle}
-                value={selectedEffort}
-                onChange={e => setSelectedEffort(e.target.value as 'low' | 'medium' | 'high' | 'xhigh')}
-              >
-                <option value="low">Low (Cepat, penalaran minimal)</option>
-                <option value="medium">Medium (Standar)</option>
-                <option value="high">High (Rekomendasi untuk P&ID rumit)</option>
-                <option value="xhigh">Extra High (Penalaran maksimal)</option>
-              </select>
-              <p style={hintStyle}>Menentukan kedalaman analisis visual pada dokumen P&ID kompleks.</p>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '16px' }}>
               <button
                 type="button"
-                onClick={checkAgy}
+                onClick={async () => {
+                  const res = await checkAgy();
+                  if (res?.authenticated) {
+                    toast.success(`Status AGY aktif (${res.models.length} model tersedia)`);
+                  } else {
+                    toast.error('Sesi OAuth AGY belum aktif atau CLI belum terpasang');
+                  }
+                }}
                 disabled={checkingAgy}
                 style={{
                   ...buttonStyle,
-                  width: '100%',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
@@ -429,7 +456,6 @@ export default function SettingsPage() {
                 {checkingAgy ? 'Memeriksa Sesi...' : '↻ Segarkan Status OAuth & Model'}
               </button>
             </div>
-          </div>
 
           {!agyStatus?.authenticated && (
             <div style={{
@@ -486,6 +512,46 @@ export default function SettingsPage() {
               max={600}
               onChange={v => setTuningValue(['rendering', 'pdfDpi'], v)}
             />
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginTop: '16px' }}>
+            <NumberField
+              label="Paralel Region Deteksi (Concurrency)"
+              hint="Jumlah potongan P&ID yang diproses bersamaan (1-6). Default 3 untuk mempercepat ~3x tanpa membebani akun."
+              value={tuning?.regions?.concurrency ?? 3}
+              step={1}
+              min={1}
+              max={6}
+              onChange={v => setTuningValue(['regions', 'concurrency'], v)}
+            />
+            <div>
+              <label style={labelStyle}>Grid Potongan Region P&amp;ID</label>
+              <select
+                style={selectStyle}
+                value={`${Number(tuning?.regions?.cols ?? 0)}x${Number(tuning?.regions?.rows ?? 0)}`}
+                onChange={e => {
+                  const [c, r] = e.target.value.split('x').map(Number);
+                  setTuning(prev => {
+                    if (!prev) return prev;
+                    return {
+                      ...prev,
+                      regions: {
+                        ...(prev.regions ?? {}),
+                        cols: Number.isFinite(c) ? c : 0,
+                        rows: Number.isFinite(r) ? r : 0,
+                      },
+                    };
+                  });
+                }}
+              >
+                <option value="0x0">Auto (Default 4×2 = 8 Region Landscape)</option>
+                <option value="3x2">3×2 (6 Region — Tercepat)</option>
+                <option value="4x2">4×2 (8 Region — Seimbang)</option>
+                <option value="5x2">5×2 (10 Region — Rapat Horizontal)</option>
+                <option value="4x3">4×3 (12 Region — Paling Detail)</option>
+              </select>
+              <p style={hintStyle}>Ubah jumlah potongan per lembar untuk menguji keseimbangan kecepatan vs detail.</p>
+            </div>
           </div>
         </div>
 

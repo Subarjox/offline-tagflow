@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { UploadSimple, Lightning, Trash, CaretLeft, CaretRight, CheckCircle, FileText, FileCode } from '@phosphor-icons/react';
 import { Card, CardHeader, Button, Badge } from '@/components/ui';
 import { LoadingOverlay } from '@/components/LoadingOverlay';
+import { toast } from '@/components/ui/Toast';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -113,8 +114,11 @@ export default function DocumentsPage() {
       setSelectedProjectId('');
       if (fileInputRef.current) fileInputRef.current.value = '';
       await fetchDocuments();
+      toast.success('Dokumen berhasil diupload');
     } catch (err: any) {
-      setUploadError(err.message ?? 'Upload failed');
+      const msg = err.message ?? 'Upload failed';
+      setUploadError(msg);
+      toast.error(msg);
     } finally {
       setUploading(false);
     }
@@ -127,9 +131,10 @@ export default function DocumentsPage() {
       const res = await fetch(`/api/documents/${doc.id}`, { method: 'DELETE' });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        alert(body.error ?? 'Delete failed');
+        toast.error(body.error ?? 'Gagal menghapus dokumen');
       } else {
         await fetchDocuments();
+        toast.success(`Dokumen "${doc.filename}" dihapus`);
       }
     } finally {
       setDeletingId(null);
@@ -151,13 +156,13 @@ export default function DocumentsPage() {
       <div>
         <h1 style={{ fontSize: '28px', fontWeight: '600', color: 'var(--foreground)', margin: '0 0 8px' }}>Documents</h1>
         <p style={{ fontSize: '14px', color: 'var(--foreground-muted)', margin: 0 }}>
-          Upload PDF drawings and DXF vector sheets to run multimodal asset detection.
+          Upload 1 lembar drawing P&amp;ID (PDF 1 halaman atau AutoCAD DXF) untuk menjalankan deteksi aset.
         </p>
       </div>
 
       {/* Upload card */}
       <Card>
-        <CardHeader title="Upload P&ID Document" subtitle="Supported formats: Vector / Scanned PDF (multi-page) or AutoCAD DXF (up to 50MB)" />
+        <CardHeader title="Upload P&ID Document" subtitle="Format didukung: PDF 1 lembar (1 halaman) atau AutoCAD DXF (maks. 50MB, 1 file per proses)" />
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '20px', marginTop: 12 }}>
           {/* Project dropdown */}
@@ -358,7 +363,7 @@ export default function DocumentsPage() {
                       </td>
                       <td style={{ padding: '14px 24px', textAlign: 'right' }}>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                          <Link href={`/detection?project_id=${doc.project_id}`} style={{ textDecoration: 'none' }}>
+                          <Link href={`/detection?project_id=${doc.project_id}&document_id=${doc.id}`} style={{ textDecoration: 'none' }}>
                             <Button style={{ height: 34, padding: '0 12px', fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                               <Lightning size={14} weight="fill" /> Run Detection
                             </Button>

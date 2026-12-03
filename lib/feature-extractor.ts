@@ -4,7 +4,8 @@
  * Uses Antigravity Headless CLI to extract structured visual attributes from a symbol crop.
  */
 
-import { runAntigravityHeadless } from '@/lib/antigravity-headless-client';
+import { runAntigravityHeadless, resolveValidAgyModel } from '@/lib/antigravity-headless-client';
+import { getAiConfig } from '@/lib/ai-config';
 
 export interface SymbolFeatures {
   shape: string;
@@ -37,9 +38,12 @@ export async function extractSymbolFeatures(
   _imageBase64: string
 ): Promise<SymbolFeatures | null> {
   try {
+    const aiCfg = await getAiConfig();
+    const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
     const res = await runAntigravityHeadless({
       prompt: FEATURE_PROMPT,
       effort: 'low',
+      model: activeModel,
     });
 
     if (res.parsedJson && typeof res.parsedJson === 'object') {

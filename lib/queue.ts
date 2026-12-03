@@ -8,6 +8,15 @@ import PQueue from 'p-queue';
 import db from '@/lib/db';
 import { runAgyDetectionJob } from '@/lib/agy-detection-runner';
 
+export interface CustomRegionBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  page?: number;
+  label?: string;
+}
+
 export const detectionQueue = new PQueue({ concurrency: 1 });
 
 export async function enqueueDetectionJob(
@@ -15,6 +24,7 @@ export async function enqueueDetectionJob(
   _legendId: string | null,
   _legendIds?: string[] | null,
   _detectionMode?: 'full' | 'flow' | 'both',
+  customRegions?: CustomRegionBox[],
 ): Promise<boolean> {
   try {
     await db.query("UPDATE detection_jobs SET status='QUEUED' WHERE id=$1", [jobId]);
@@ -22,7 +32,7 @@ export async function enqueueDetectionJob(
     // Dispatch directly to in-process queue
     detectionQueue.add(async () => {
       console.log(`[in-process-queue] Executing detection job ${jobId} via AGY Headless Runner...`);
-      await runAgyDetectionJob(jobId);
+      await runAgyDetectionJob(jobId, customRegions && customRegions.length > 0 ? { customRegions } : undefined);
     });
 
     return true;

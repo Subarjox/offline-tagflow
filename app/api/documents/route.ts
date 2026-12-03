@@ -55,7 +55,14 @@ export async function POST(request: NextRequest) {
     }
 
     const formData = await request.formData();
-    const file = formData.get('file') as File | null;
+    const allFiles = formData.getAll('file').filter((f): f is File => f instanceof File);
+    if (allFiles.length > 1) {
+      return NextResponse.json(
+        { error: 'Hanya diperbolehkan mengupload 1 file P&ID dalam satu waktu.' },
+        { status: 400 }
+      );
+    }
+    const file = (allFiles[0] ?? formData.get('file')) as File | null;
     const projectId = formData.get('project_id') as string | null;
 
     if (!file || !projectId)
@@ -161,6 +168,14 @@ export async function POST(request: NextRequest) {
       pdfDoc = await PDFDocument.load(buffer as unknown as Uint8Array, { ignoreEncryption: true });
       pageCount = pdfDoc.getPageCount();
       if (pageCount === 0) throw new Error('Empty PDF: 0 pages');
+      if (pageCount > 1) {
+        return NextResponse.json(
+          {
+            error: `Upload ditolak: file PDF memiliki ${pageCount} halaman. Sistem dibatasi maksimal 1 lembar (1 halaman) P&ID per upload agar proses deteksi tetap hemat dan optimal.`,
+          },
+          { status: 400 }
+        );
+      }
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       return NextResponse.json({ error: 'Invalid or corrupted PDF', details: msg }, { status: 400 });

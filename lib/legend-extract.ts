@@ -9,7 +9,8 @@
 import path from 'path';
 import fs from 'fs';
 import sharp, { type OverlayOptions } from 'sharp';
-import { runAntigravityHeadless } from '@/lib/antigravity-headless-client';
+import { getAiConfig } from '@/lib/ai-config';
+import { runAntigravityHeadless, resolveValidAgyModel } from '@/lib/antigravity-headless-client';
 import {
   buildRegions,
   regionPixelRect,
@@ -169,6 +170,8 @@ export async function extractLegendSymbolsFromPng(
   // inspects ~25-35 crisp symbols instead of choking on an 8192-token stdout limit.
   const regions = imgW >= 400 && imgH >= 400 ? buildRegions(2, 2, 0.12) : buildRegions(1, 1, 0);
   const allSymbols: ParsedSymbol[] = [];
+  const aiCfg = await getAiConfig();
+  const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
 
   for (let rIdx = 0; rIdx < regions.length; rIdx++) {
     const region = regions[rIdx];
@@ -247,6 +250,7 @@ After calling write_file, reply "REGION_SAVED".`;
 
       const res = await runAntigravityHeadless({
         prompt,
+        model: activeModel,
         effort: 'low',
         timeoutMs: 150_000,
         logLabel: `legend-p${page}-r${rIdx}`,
@@ -341,8 +345,11 @@ RETURN ONLY A VALID JSON OBJECT:
   "visualSummary": "One concise sentence describing the exact graphic lines/shapes visible in this crop."
 }`;
 
+    const aiCfg = await getAiConfig();
+    const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
     const res = await runAntigravityHeadless({
       prompt,
+      model: activeModel,
       effort: 'low',
       timeoutMs: 90_000,
       logLabel: 'legend-crop-describe',
@@ -390,6 +397,8 @@ export async function describeLegendSymbolCrops(
   const CELL_H = HEADER_H + IMG_H + 8;
 
   const totalBatches = Math.ceil(items.length / BATCH_SIZE);
+  const aiCfg = await getAiConfig();
+  const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
 
   for (let bIdx = 0; bIdx < totalBatches; bIdx++) {
     const batch = items.slice(bIdx * BATCH_SIZE, (bIdx + 1) * BATCH_SIZE);
@@ -490,6 +499,7 @@ After calling write_file, reply "SHEET_DONE".`;
 
       const agyRes = await runAntigravityHeadless({
         prompt,
+        model: activeModel,
         effort: 'low',
         timeoutMs: 150_000,
         logLabel: `legend-describe-b${bIdx}`,

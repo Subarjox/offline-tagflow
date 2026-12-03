@@ -47,7 +47,8 @@ const envSchema = z.object({
   ANTHROPIC_API_KEY: z.string().optional(),
   ANTHROPIC_MODEL: z.string().default('claude-3-7-sonnet-20250219'),
   AI_PROVIDER: z.enum(['agy_headless', 'gemini', 'openai', 'anthropic', 'deepseek']).default('agy_headless'),
-  AGY_DETECTION_EFFORT: z.enum(['low', 'medium', 'high']).default('medium'),
+  AGY_DETECTION_EFFORT: z.enum(['low', 'medium', 'high', 'xhigh']).default('medium'),
+  AGY_REGION_CONCURRENCY: z.coerce.number().int().min(1).max(6).default(3),
   REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
   STORAGE_PATH: z.string().default('./storage'),
 

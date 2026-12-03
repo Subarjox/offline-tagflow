@@ -62,6 +62,72 @@ export function getAgyBinaryPath(): string {
   return 'agy';
 }
 
+const AGY_MODEL_CACHE_TTL_MS = 60_000;
+let agyModelCache: { models: AgyModelItem[]; authenticated: boolean; at: number } | null = null;
+
+function parseAgyModelsOutput(modelsOutput: string): AgyModelItem[] {
+  const parsed: AgyModelItem[] = [];
+  for (const line of modelsOutput.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('Fetching')) continue;
+    const parts = trimmed.split('\t');
+    if (parts.length >= 2) {
+      parsed.push({ id: parts[0].trim(), name: parts[1].trim() });
+    } else {
+      parsed.push({ id: trimmed, name: trimmed });
+    }
+  }
+  return parsed;
+}
+
+export async function getAvailableAgyModels(force = false): Promise<{
+  authenticated: boolean;
+  models: AgyModelItem[];
+}> {
+  if (!force && agyModelCache && Date.now() - agyModelCache.at < AGY_MODEL_CACHE_TTL_MS) {
+    return { authenticated: agyModelCache.authenticated, models: agyModelCache.models };
+  }
+
+  const binary = getAgyBinaryPath();
+  try {
+    const modelsOutput = execSync(`"${binary}" models`, {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    const models = parseAgyModelsOutput(modelsOutput);
+    agyModelCache = { authenticated: true, models, at: Date.now() };
+    return { authenticated: true, models };
+  } catch {
+    agyModelCache = { authenticated: false, models: [], at: Date.now() };
+    return { authenticated: false, models: [] };
+  }
+}
+
+/**
+ * Validate a configured model ID against the currently authenticated `agy models` list.
+ * Returns `preferredModel` only if it is available on the active OAuth account; otherwise
+ * falls back to `undefined` so `agy` safely uses its account default instead of failing.
+ */
+export async function resolveValidAgyModel(preferredModel?: string | null): Promise<string | undefined> {
+  const candidate = preferredModel?.trim();
+  if (!candidate) return undefined;
+
+  const { authenticated, models } = await getAvailableAgyModels(false);
+  if (!authenticated || models.length === 0) {
+    return undefined;
+  }
+
+  if (models.some((m) => m.id === candidate)) {
+    return candidate;
+  }
+
+  console.warn(
+    `[agy] Configured model "${candidate}" is not in active agy models (${models.map((m) => m.id).join(', ')}); using CLI default.`,
+  );
+  return undefined;
+}
+
 /**
  * Check Antigravity CLI installation and OAuth status.
  */
@@ -72,7 +138,7 @@ export async function getAgyStatus(): Promise<AgyStatusResult> {
   let version: string | null = null;
   let authenticated = false;
   let models: AgyModelItem[] = [];
-  let selectedModel = 'gemini-3.8-flash-high';
+  let selectedModel = '';
 
   try {
     const verOutput = execSync(`"${binary}" --version`, {
@@ -89,31 +155,11 @@ export async function getAgyStatus(): Promise<AgyStatusResult> {
   }
 
   if (installed) {
-    try {
-      const modelsOutput = execSync(`"${binary}" models`, {
-        encoding: 'utf-8',
-        stdio: ['pipe', 'pipe', 'ignore'],
-        windowsHide: true,
-      });
-
-      authenticated = true;
-      const lines = modelsOutput.split('\n');
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('Fetching')) continue;
-        const parts = trimmed.split('\t');
-        if (parts.length >= 2) {
-          models.push({ id: parts[0].trim(), name: parts[1].trim() });
-        } else {
-          models.push({ id: trimmed, name: trimmed });
-        }
-      }
-
-      if (models.length > 0) {
-        selectedModel = models[0].id;
-      }
-    } catch {
-      authenticated = false;
+    const res = await getAvailableAgyModels(true);
+    authenticated = res.authenticated;
+    models = res.models;
+    if (models.length > 0) {
+      selectedModel = models[0].id;
     }
   }
 
@@ -148,14 +194,21 @@ export async function runAntigravityHeadless(
   }
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const logFilePath = path.join(logsDir, `agy-${logLabel}-${timestamp}.log`);
+  const uniqueSuffix = Math.random().toString(36).slice(2, 6);
+  const logFilePath = path.join(logsDir, `agy-${logLabel}-${timestamp}-${uniqueSuffix}.log`);
   const latestLogPath = path.join(logsDir, 'agy-latest.log');
 
-  const logHeader = `=== ANTIGRAVITY HEADLESS EXECUTION ===\nTimestamp: ${new Date().toISOString()}\nModel: ${model || 'default'}\nEffort: ${effort}\nPrompt:\n${prompt}\n======================================\n\n`;
+  const trimmedModel = model?.trim() || undefined;
+  const embeddedEffortMatch = trimmedModel?.match(/-(low|medium|high|xhigh|max)$/i);
+  const effectiveEffortLabel = embeddedEffortMatch
+    ? `${embeddedEffortMatch[1].toLowerCase()} (from model)`
+    : effort;
+
+  const logHeader = `=== ANTIGRAVITY HEADLESS EXECUTION ===\nTimestamp: ${new Date().toISOString()}\nModel: ${trimmedModel || 'default'}\nEffort: ${effectiveEffortLabel}\nPrompt:\n${prompt}\n======================================\n\n`;
   fs.writeFileSync(logFilePath, logHeader, 'utf-8');
   fs.writeFileSync(latestLogPath, logHeader, 'utf-8');
 
-  console.log(`[agy] Spawning process (model: ${model || 'default'}, effort: ${effort})...`);
+  console.log(`[agy] Spawning process (model: ${trimmedModel || 'default'}, effort: ${effectiveEffortLabel})...`);
   console.log(`[agy] Logging to: ${logFilePath}`);
 
   return new Promise((resolve, reject) => {
@@ -163,11 +216,15 @@ export async function runAntigravityHeadless(
       '--dangerously-skip-permissions',
       '--output-format',
       'json',
-      `--effort=${effort}`,
     ];
 
-    if (model) {
-      args.push(`--model=${model}`);
+    if (trimmedModel) {
+      args.push(`--model=${trimmedModel}`);
+    }
+    // Models with embedded effort suffix (e.g. gemini-4-hydrogen-medium) reject
+    // an explicit --effort flag if it differs; only pass --effort when needed.
+    if (!embeddedEffortMatch) {
+      args.push(`--effort=${effort}`);
     }
 
     const agyBin = getAgyBinaryPath();
@@ -228,6 +285,14 @@ export async function runAntigravityHeadless(
       try {
         const rawJson = JSON.parse(stdout.trim());
         const responseText = rawJson.response || '';
+
+        if (rawJson.status === 'ERROR' || (code !== 0 && rawJson.error)) {
+          const cliErr = String(
+            rawJson.error || stderr.trim() || `Antigravity CLI returned status=${rawJson.status} (exit=${code})`,
+          );
+          console.error(`[agy] Failed: ${cliErr}`);
+          return reject(new Error(cliErr));
+        }
 
         let parsedJson: unknown = null;
         try {

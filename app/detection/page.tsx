@@ -30,6 +30,7 @@ import AddManualAssetModal, { BoundingBoxCoords } from '@/components/detection/A
 import type { DxfDrawBbox } from '@/components/DxfViewer';
 import DedupModal from '@/components/detection/DedupModal';
 import { getAssetTypeColor } from '@/lib/asset-type-colors';
+import { toast } from '@/components/ui/Toast';
 
 const DxfViewer = dynamic(() => import('@/components/DxfViewer'), {
   ssr: false,
@@ -127,6 +128,7 @@ function DetectionContent() {
   const [documentId, setDocumentId] = useState<string>('');
   const [selectedLegendId, setSelectedLegendId] = useState<string | null>(null);
   const [selectedLegendIds, setSelectedLegendIds] = useState<string[]>([]);
+  const hasSelectedLegend = selectedLegendIds.length > 0 || Boolean(selectedLegendId);
   const [running, setRunning] = useState(false);
   const [jobProgress, setJobProgress] = useState<JobProgress | null>(null);
   const pollTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -231,8 +233,12 @@ function DetectionContent() {
     [rotation],
   );
 
-  // Manual Asset Drawing State
+  // Manual Asset & Region-Screenshot Drawing State
   const [isDrawingMode, setIsDrawingMode] = useState(false);
+  const [drawPurpose, setDrawPurpose] = useState<'manual' | 'screenshot'>('manual');
+  const [screenshotRegions, setScreenshotRegions] = useState<
+    Array<{ id: string; page: number; x: number; y: number; width: number; height: number }>
+  >([]);
   const [drawingStart, setDrawingStart] = useState<{ x: number; y: number } | null>(null);
   const [currentDrawRect, setCurrentDrawRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState(false);
@@ -290,6 +296,11 @@ function DetectionContent() {
     setDrawingStart(null);
     setCurrentDrawRect(null);
   }, [page, documentId]);
+
+  useEffect(() => {
+    setDrawPurpose('manual');
+    setScreenshotRegions([]);
+  }, [documentId]);
 
   // Auto-navigate to first sheet with detections (DXF viewer)
   useEffect(() => {
@@ -367,8 +378,10 @@ function DetectionContent() {
           setDocumentId(queryDocId);
           const found = docs.find((d: Document) => d.id === queryDocId);
           if (found?.project_id) setSelectedProjectId(found.project_id);
+        } else if (queryProjectId) {
+          const firstInProject = docs.find((d: Document) => d.project_id === queryProjectId);
+          if (firstInProject) setDocumentId(firstInProject.id);
         }
-        // Default: kosong — user pilih sendiri
       })
       .catch((err) => console.error('[detection] load docs failed:', err));
   }, [searchParams]);
@@ -397,8 +410,8 @@ function DetectionContent() {
     setLoadingDets(true);
     try {
       const param = jobId
-        ? `job_id=${jobId}&limit=1000`
-        : `document_id=${documentId}&limit=1000`;
+        ? `job_id=${jobId}&limit=2000`
+        : `document_id=${documentId}&limit=2000`;
       console.log('[detection] fetch detections:', `/api/detections?${param}`);
       const res = await fetch(`/api/detections?${param}`);
       const body = await res.json();
@@ -467,7 +480,7 @@ function DetectionContent() {
               stageText: `Detection completed! ${jData.stats?.total ?? 0} physical assets detected.`,
               stats: jData.stats,
             });
-            await loadDetections(jobId);
+            await loadDetections();
             setTimeout(() => {
               setJobProgress((prev) => (prev?.status === 'COMPLETED' ? null : prev));
             }, 4500);
@@ -554,26 +567,31 @@ function DetectionContent() {
       setZoom(1);
       setRotation(0);
 
-      // Fetch latest job for this document, load detections scoped to that job
+      // Load all detections for this document so prior jobs / Region Screenshot runs
+      // stay visible even if a newer job failed or only scanned part of the sheet.
+      loadDetections();
+
+      // Check latest job only to track an active/pending background job or show job link.
       fetch(`/api/detection/jobs?document_id=${documentId}&limit=1`)
         .then((r) => r.json())
         .then((body) => {
           const latestJob = Array.isArray(body?.data) ? body.data[0] : null;
           if (latestJob) {
             setActiveJobId(latestJob.id);
-            loadDetections(latestJob.id);
             if (latestJob.status === 'PROCESSING' || latestJob.status === 'PENDING') {
               monitorJob(latestJob.id);
             }
           } else {
-            // No job yet — load by document (empty or legacy)
-            loadDetections();
+            setActiveJobId(null);
           }
         })
         .catch((err) => {
           console.warn('[detection] check active job failed:', err);
-          loadDetections();
         });
+    } else {
+      setDetections([]);
+      setActiveJobId(null);
+      setDuplicateCount(null);
     }
 
     return () => {
@@ -581,9 +599,15 @@ function DetectionContent() {
     };
   }, [documentId, loadDetections, monitorJob]);
 
-  // 3. Trigger Detection
-  const handleRunDetection = async () => {
+  // 3. Trigger Detection (full page or custom Region-Screenshot boxes)
+  const triggerDetectionJob = async (
+    customRegions?: Array<{ x: number; y: number; width: number; height: number; page: number; label: string }>,
+  ) => {
     if (!documentId) return;
+    if (!hasSelectedLegend) {
+      toast.error('Pilih minimal 1 Legend terlebih dahulu sebelum menjalankan deteksi.');
+      return;
+    }
     setRunning(true);
     try {
       const res = await fetch('/api/detection/jobs', {
@@ -593,16 +617,28 @@ function DetectionContent() {
           document_id: documentId,
           legend_id: selectedLegendId || undefined,
           legend_ids: selectedLegendIds.length ? selectedLegendIds : undefined,
+          custom_regions: customRegions && customRegions.length > 0 ? customRegions : undefined,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Job creation failed');
+
+      if (customRegions && customRegions.length > 0) {
+        setIsDrawingMode(false);
+        setDrawPurpose('manual');
+        setScreenshotRegions([]);
+        toast.info(`Scan Region Screenshot (${customRegions.length} area) dimulai`);
+      } else {
+        toast.info('Job deteksi P&ID dimulai');
+      }
 
       const jobId = data.job?.id || data.id;
       setActiveJobId(jobId);
       monitorJob(jobId);
     } catch (err) {
       console.error('[detection] start job failed:', err);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      toast.error(errMsg);
       setRunning(false);
       setJobProgress({
         jobId: 'error',
@@ -614,35 +650,60 @@ function DetectionContent() {
     }
   };
 
+  const handleRunDetection = async () => {
+    await triggerDetectionJob();
+  };
+
+  const handleRunScreenshotDetection = async () => {
+    if (screenshotRegions.length === 0) return;
+    await triggerDetectionJob(
+      screenshotRegions.map((r, idx) => ({
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+        page: r.page,
+        label: `screenshot #${idx + 1}`,
+      })),
+    );
+  };
+
   // 4. Quick Actions: Approve, Reject, Edit
   const handleApprove = async (id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
     try {
-      await fetch(`/api/detections/${id}/confirm`, { method: 'POST' });
+      const res = await fetch(`/api/detections/${id}/confirm`, { method: 'POST' });
+      if (!res.ok) throw new Error('Gagal menyetujui deteksi');
       setDetections((prev) =>
         prev.map((d) => (d.id === id ? { ...d, review_status: 'APPROVED', detection_status: 'CONFIRMED' } : d))
       );
+      toast.success('Deteksi disetujui');
     } catch (err) {
       console.error('[detection] approve failed:', err);
+      toast.error(err instanceof Error ? err.message : 'Gagal menyetujui deteksi');
     }
   };
 
   const handleReject = async (id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
     try {
-      await fetch(`/api/detections/${id}/reject`, { method: 'POST' });
+      const res = await fetch(`/api/detections/${id}/reject`, { method: 'POST' });
+      if (!res.ok) throw new Error('Gagal menolak deteksi');
       setDetections((prev) =>
         prev.map((d) => (d.id === id ? { ...d, review_status: 'REJECTED', detection_status: 'REJECTED' } : d))
       );
+      toast.info('Deteksi ditandai ditolak');
     } catch (err) {
       console.error('[detection] reject failed:', err);
+      toast.error(err instanceof Error ? err.message : 'Gagal menolak deteksi');
     }
   };
 
   const handleDelete = async (id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
     try {
-      await fetch(`/api/detections/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/detections/${id}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error('Gagal menghapus deteksi');
       setDetections((prev) => prev.filter((d) => d.id !== id));
       if (selectedId === id) setSelectedId(null);
       setSelectedIds((prev) => {
@@ -651,8 +712,10 @@ function DetectionContent() {
         next.delete(id);
         return next;
       });
+      toast.success('Deteksi dihapus');
     } catch (err) {
       console.error('[detection] delete failed:', err);
+      toast.error(err instanceof Error ? err.message : 'Gagal menghapus deteksi');
     }
   };
 
@@ -664,8 +727,10 @@ function DetectionContent() {
       setDetections((prev) => prev.filter((d) => !selectedIds.has(d.id)));
       if (selectedId && selectedIds.has(selectedId)) setSelectedId(null);
       setSelectedIds(new Set());
+      toast.success(`${ids.length} deteksi berhasil dihapus`);
     } catch (err) {
       console.error('[detection] bulk delete failed:', err);
+      toast.error('Gagal menghapus beberapa deteksi');
     }
   };
 
@@ -733,8 +798,10 @@ function DetectionContent() {
         prev.map((d) => (d.id === editingItem.id ? { ...d, ...editForm } : d))
       );
       setEditingItem(null);
+      toast.success('Perubahan deteksi tersimpan');
     } catch (err) {
       console.error('[detection] save edit failed:', err);
+      toast.error('Gagal menyimpan perubahan deteksi');
     } finally {
       setEditSaving(false);
     }
@@ -776,9 +843,10 @@ function DetectionContent() {
         prev.map((d) => (selectedIds.has(d.id) ? { ...d, review_status: 'APPROVED', detection_status: 'CONFIRMED' } : d))
       );
       setSelectedIds(new Set());
+      toast.success(`${ids.length} deteksi berhasil disetujui`);
     } catch (err: any) {
       console.error('[detection] bulk approve failed:', err);
-      alert(err.message || 'Bulk approve failed');
+      toast.error(err.message || 'Bulk approve failed');
     }
   };
 
@@ -799,9 +867,10 @@ function DetectionContent() {
         prev.map((d) => (selectedIds.has(d.id) ? { ...d, review_status: 'REJECTED', detection_status: 'REJECTED' } : d))
       );
       setSelectedIds(new Set());
+      toast.info(`${ids.length} deteksi ditolak`);
     } catch (err: any) {
       console.error('[detection] bulk reject failed:', err);
-      alert(err.message || 'Bulk reject failed');
+      toast.error(err.message || 'Bulk reject failed');
     }
   };
 
@@ -833,8 +902,14 @@ function DetectionContent() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Auto-tag failed');
       await loadDetections();
+      toast.success(
+        data.count > 0
+          ? `${data.count} aset berhasil diberi tag otomatis`
+          : 'Tidak ada deteksi tanpa tag yang perlu diisi',
+      );
     } catch (err) {
       console.error('[detection] auto-tag failed:', err);
+      toast.error(err instanceof Error ? err.message : 'Auto-tag gagal');
     } finally {
       setAutoTagging(false);
     }
@@ -912,9 +987,12 @@ function DetectionContent() {
               onChange={(e) => {
                 const pId = e.target.value;
                 setSelectedProjectId(pId);
-                if (documentId) {
+                if (pId) {
                   const curDoc = documents.find((d) => d.id === documentId);
-                  if (pId && curDoc && curDoc.project_id !== pId) setDocumentId('');
+                  if (!curDoc || curDoc.project_id !== pId) {
+                    const firstInProj = documents.find((d) => d.project_id === pId);
+                    setDocumentId(firstInProj ? firstInProj.id : '');
+                  }
                 }
               }}
               style={{
@@ -980,12 +1058,19 @@ function DetectionContent() {
               setSelectedLegendIds(ids);
               setSelectedLegendId(ids[0] ?? null);
             }}
-            placeholder="Select Legend standard…"
+            placeholder="Pilih Legend (Wajib)…"
           />
 
           <button
             onClick={handleRunDetection}
-            disabled={running || !documentId}
+            disabled={running || !documentId || !hasSelectedLegend}
+            title={
+              !documentId
+                ? 'Pilih dokumen terlebih dahulu'
+                : !hasSelectedLegend
+                ? 'Pilih minimal 1 Legend terlebih dahulu sebelum menjalankan deteksi'
+                : 'Jalankan deteksi pada seluruh halaman P&ID'
+            }
             style={{
               padding: '6px 14px',
               borderRadius: 'var(--radius-sm)',
@@ -994,8 +1079,8 @@ function DetectionContent() {
               color: '#fff',
               fontSize: 12,
               fontWeight: 600,
-              cursor: running ? 'not-allowed' : 'pointer',
-              opacity: running ? 0.8 : 1,
+              cursor: running || !documentId || !hasSelectedLegend ? 'not-allowed' : 'pointer',
+              opacity: running || !documentId || !hasSelectedLegend ? 0.55 : 1,
               display: 'inline-flex',
               alignItems: 'center',
               gap: 6,
@@ -1509,7 +1594,10 @@ function DetectionContent() {
               <button
                 type="button"
                 onClick={() => {
-                  setIsDrawingMode((v) => !v);
+                  const nextActive = !(isDrawingMode && drawPurpose === 'manual');
+                  setDrawPurpose('manual');
+                  setRecropId(null);
+                  setIsDrawingMode(nextActive);
                   setDrawingStart(null);
                   setCurrentDrawRect(null);
                 }}
@@ -1518,22 +1606,110 @@ function DetectionContent() {
                   padding: '3px 10px',
                   fontSize: 11,
                   borderRadius: 'var(--radius-sm)',
-                  border: `1px solid ${isDrawingMode ? '#22c55e' : 'var(--border)'}`,
-                  background: isDrawingMode ? 'rgba(34, 197, 94, 0.18)' : 'var(--surface)',
-                  color: isDrawingMode ? '#22c55e' : 'var(--foreground)',
+                  border: `1px solid ${isDrawingMode && drawPurpose === 'manual' ? '#22c55e' : 'var(--border)'}`,
+                  background: isDrawingMode && drawPurpose === 'manual' ? 'rgba(34, 197, 94, 0.18)' : 'var(--surface)',
+                  color: isDrawingMode && drawPurpose === 'manual' ? '#22c55e' : 'var(--foreground)',
                   cursor: !documentId ? 'not-allowed' : 'pointer',
                   fontWeight: 600,
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 5,
                   opacity: !documentId ? 0.5 : 1,
-                  boxShadow: isDrawingMode ? '0 0 10px rgba(34,197,94,0.3)' : 'none',
+                  boxShadow: isDrawingMode && drawPurpose === 'manual' ? '0 0 10px rgba(34,197,94,0.3)' : 'none',
                 }}
                 title={isDxf ? 'Klik dan drag area simbol pada viewer DXF untuk menambah aset' : 'Draw bounding box on PDF preview to add asset'}
               >
                 <Plus size={12} weight="bold" />
-                {isDrawingMode ? 'Drawing Mode Active' : 'Add Asset Manual'}
+                {isDrawingMode && drawPurpose === 'manual' ? 'Drawing Mode Active' : 'Add Asset Manual'}
               </button>
+
+              {!isDxf && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextActive = !(isDrawingMode && drawPurpose === 'screenshot');
+                      setDrawPurpose('screenshot');
+                      setRecropId(null);
+                      setIsDrawingMode(nextActive);
+                      setDrawingStart(null);
+                      setCurrentDrawRect(null);
+                    }}
+                    disabled={!documentId || running || !hasSelectedLegend}
+                    style={{
+                      padding: '3px 10px',
+                      fontSize: 11,
+                      borderRadius: 'var(--radius-sm)',
+                      border: `1px solid ${isDrawingMode && drawPurpose === 'screenshot' ? '#06b6d4' : 'var(--border)'}`,
+                      background: isDrawingMode && drawPurpose === 'screenshot' ? 'rgba(6, 182, 212, 0.18)' : 'var(--surface)',
+                      color: isDrawingMode && drawPurpose === 'screenshot' ? '#06b6d4' : 'var(--foreground)',
+                      cursor: !documentId || running || !hasSelectedLegend ? 'not-allowed' : 'pointer',
+                      fontWeight: 600,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      opacity: !documentId || running || !hasSelectedLegend ? 0.5 : 1,
+                    }}
+                    title={
+                      !hasSelectedLegend
+                        ? 'Pilih minimal 1 Legend terlebih dahulu sebelum memakai Region Screenshot'
+                        : 'Kotaki area spesifik pada P&ID agar hanya area tersebut yang dipindai oleh AGY'
+                    }
+                  >
+                    <Crop size={12} weight="bold" />
+                    {isDrawingMode && drawPurpose === 'screenshot' ? 'Screenshot Mode Active' : 'Region Screenshot'}
+                  </button>
+
+                  {screenshotRegions.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleRunScreenshotDetection}
+                        disabled={running || !hasSelectedLegend}
+                        title={
+                          !hasSelectedLegend
+                            ? 'Pilih minimal 1 Legend terlebih dahulu sebelum memindai area'
+                            : 'Jalankan deteksi AGY hanya pada kotak area yang dipilih'
+                        }
+                        style={{
+                          padding: '3px 10px',
+                          fontSize: 11,
+                          borderRadius: 'var(--radius-sm)',
+                          border: '1px solid #0891b2',
+                          background: '#0891b2',
+                          color: '#fff',
+                          cursor: running || !hasSelectedLegend ? 'not-allowed' : 'pointer',
+                          opacity: running || !hasSelectedLegend ? 0.55 : 1,
+                          fontWeight: 600,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                        }}
+                      >
+                        <Lightning size={12} weight="fill" />
+                        Scan Area ({screenshotRegions.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setScreenshotRegions([])}
+                        disabled={running}
+                        style={{
+                          padding: '3px 7px',
+                          fontSize: 11,
+                          borderRadius: 'var(--radius-sm)',
+                          border: '1px solid var(--border)',
+                          background: 'var(--surface)',
+                          color: 'var(--foreground-muted)',
+                          cursor: running ? 'not-allowed' : 'pointer',
+                        }}
+                        title="Hapus semua kotak Region Screenshot"
+                      >
+                        Clear
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
             </div>
           </div>
 
@@ -1542,26 +1718,29 @@ function DetectionContent() {
             <div
               style={{
                 padding: '6px 12px',
-                background: 'rgba(34, 197, 94, 0.12)',
-                borderBottom: '1px solid rgba(34, 197, 94, 0.3)',
+                background: drawPurpose === 'screenshot' ? 'rgba(6, 182, 212, 0.12)' : 'rgba(34, 197, 94, 0.12)',
+                borderBottom: `1px solid ${drawPurpose === 'screenshot' ? 'rgba(6, 182, 212, 0.35)' : 'rgba(34, 197, 94, 0.3)'}`,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 fontSize: 11,
-                color: '#22c55e',
+                color: drawPurpose === 'screenshot' ? '#06b6d4' : '#22c55e',
                 fontWeight: 600,
                 flexShrink: 0,
               }}
             >
               <span>
-                {recropId 
+                {recropId
                   ? 'Mode Recrop: Klik dan drag untuk menandai ulang area simbol yang terdeteksi.'
+                  : drawPurpose === 'screenshot'
+                  ? `Mode Region Screenshot Aktif (${screenshotRegions.length} kotak): Klik dan drag 1 atau beberapa area P&ID untuk dipindai oleh AGY, lalu klik "Scan Area".`
                   : 'Mode Seleksi Aktif: Klik dan drag mouse pada gambar P&ID untuk menandai area simbol asset baru.'}
               </span>
               <button
                 type="button"
                 onClick={() => {
                   setIsDrawingMode(false);
+                  setDrawPurpose('manual');
                   setDrawingStart(null);
                   setCurrentDrawRect(null);
                   setRecropId(null);
@@ -1569,14 +1748,14 @@ function DetectionContent() {
                 style={{
                   background: 'none',
                   border: 'none',
-                  color: '#22c55e',
+                  color: drawPurpose === 'screenshot' ? '#06b6d4' : '#22c55e',
                   textDecoration: 'underline',
                   cursor: 'pointer',
                   fontSize: 11,
                   fontWeight: 600,
                 }}
               >
-                Batalkan
+                Selesai / Tutup
               </button>
             </div>
           )}
@@ -1666,18 +1845,38 @@ function DetectionContent() {
                       bbox_w: finalBbox.w,
                       bbox_h: finalBbox.h,
                     }),
-                  }).catch((err) => console.error('[detection] save bbox failed:', err));
+                  })
+                    .then((res) => {
+                      if (!res.ok) throw new Error('Gagal menyimpan posisi kotak');
+                      toast.success('Posisi kotak diperbarui');
+                    })
+                    .catch((err) => {
+                      console.error('[detection] save bbox failed:', err);
+                      toast.error('Gagal menyimpan posisi kotak');
+                    });
                 }
               } else if (isDrawingMode && drawingStart && currentDrawRect) {
                 if (currentDrawRect.w >= 8 && currentDrawRect.h >= 8) {
-                  setPendingBbox({
+                  const box = {
                     x: Math.round(currentDrawRect.x),
                     y: Math.round(currentDrawRect.y),
                     width: Math.round(currentDrawRect.w),
                     height: Math.round(currentDrawRect.h),
-                  });
-                  setManualModalOpen(true);
-                  setIsDrawingMode(false);
+                  };
+                  if (drawPurpose === 'screenshot') {
+                    setScreenshotRegions((prev) => [
+                      ...prev,
+                      {
+                        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                        page,
+                        ...box,
+                      },
+                    ]);
+                  } else {
+                    setPendingBbox(box);
+                    setManualModalOpen(true);
+                    setIsDrawingMode(false);
+                  }
                 }
                 setDrawingStart(null);
                 setCurrentDrawRect(null);
@@ -2036,6 +2235,43 @@ function DetectionContent() {
                         );
                       })}
 
+                    {/* Region-Screenshot Selected Boxes */}
+                    {screenshotRegions
+                      .filter((r) => r.page === page)
+                      .map((r, idx) => (
+                        <g key={r.id}>
+                          <rect
+                            x={r.x}
+                            y={r.y}
+                            width={r.width}
+                            height={r.height}
+                            fill="rgba(6, 182, 212, 0.14)"
+                            stroke="#06b6d4"
+                            strokeWidth={2.5}
+                            vectorEffect="non-scaling-stroke"
+                            strokeDasharray="6 3"
+                          />
+                          <rect
+                            x={r.x}
+                            y={Math.max(2, r.y - 14)}
+                            width={74}
+                            height={12}
+                            rx={2}
+                            fill="#0891b2"
+                          />
+                          <text
+                            x={r.x + 4}
+                            y={Math.max(2, r.y - 14) + 9}
+                            fill="#fff"
+                            fontSize={8}
+                            fontFamily="ui-monospace, monospace"
+                            fontWeight={700}
+                          >
+                            {`SCAN #${idx + 1}`}
+                          </text>
+                        </g>
+                      ))}
+
                     {/* Live Manual Selection Bounding Box */}
                     {currentDrawRect && (
                       <g>
@@ -2044,8 +2280,8 @@ function DetectionContent() {
                           y={currentDrawRect.y}
                           width={currentDrawRect.w}
                           height={currentDrawRect.h}
-                          fill="rgba(34, 197, 94, 0.25)"
-                          stroke="#22c55e"
+                          fill={drawPurpose === 'screenshot' ? 'rgba(6, 182, 212, 0.22)' : 'rgba(34, 197, 94, 0.25)'}
+                          stroke={drawPurpose === 'screenshot' ? '#06b6d4' : '#22c55e'}
                           strokeWidth={2}
                           vectorEffect="non-scaling-stroke"
                           strokeDasharray="4 2"
@@ -2053,10 +2289,10 @@ function DetectionContent() {
                         <rect
                           x={currentDrawRect.x}
                           y={Math.max(2, currentDrawRect.y - 14)}
-                          width={95}
+                          width={108}
                           height={12}
                           rx={2}
-                          fill="#22c55e"
+                          fill={drawPurpose === 'screenshot' ? '#0891b2' : '#22c55e'}
                         />
                         <text
                           x={currentDrawRect.x + 3}
@@ -2066,7 +2302,7 @@ function DetectionContent() {
                           fontFamily="ui-monospace, monospace"
                           fontWeight={700}
                         >
-                          + NEW ASSET
+                          {drawPurpose === 'screenshot' ? 'SCAN REGION' : '+ NEW ASSET'}
                         </text>
                       </g>
                     )}
@@ -2696,6 +2932,7 @@ function DetectionContent() {
         onSuccess={(newDetection) => {
           setDetections((prev) => [newDetection, ...prev]);
           setSelectedId(newDetection.id);
+          toast.success('Aset manual berhasil ditambahkan');
         }}
       />
       {/* ── Deduplicate Modal ─────────────────────────────────────────── */}
@@ -2705,9 +2942,14 @@ function DetectionContent() {
           documentId={documentId}
           documentName={activeDoc?.filename}
           onClose={() => setIsDedupOpen(false)}
-          onSuccess={(_deletedCount) => {
+          onSuccess={(deletedCount) => {
             loadDetections();
             if (documentId) checkDuplicates(documentId);
+            toast.success(
+              deletedCount > 0
+                ? `${deletedCount} duplikat berhasil dibersihkan`
+                : 'Deduplikasi selesai',
+            );
           }}
         />
       )}

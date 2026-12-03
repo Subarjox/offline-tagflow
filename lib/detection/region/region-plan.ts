@@ -88,10 +88,11 @@ export function buildRegions(cols: number, rows: number, overlap = 0.15): Region
  */
 export function gridForAspect(imgWidth: number, imgHeight: number): { cols: number; rows: number } {
   const aspect = imgWidth / Math.max(1, imgHeight);
-  // ISO A-series landscape sheets are ~1.414; ANSI B/D landscape ~1.29-1.54
-  if (aspect >= 1.3) return { cols: 4, rows: 3 };
-  if (aspect > 1) return { cols: 3, rows: 3 };
-  return { cols: 3, rows: 4 };
+  // Default 8 regions (4x2 landscape / 2x4 portrait) and 6 regions (3x2 squarish)
+  // to balance symbol sharpness against AGY runtime/quota; overrideable via Settings.
+  if (aspect >= 1.3) return { cols: 4, rows: 2 };
+  if (aspect > 1) return { cols: 3, rows: 2 };
+  return { cols: 2, rows: 4 };
 }
 
 /**

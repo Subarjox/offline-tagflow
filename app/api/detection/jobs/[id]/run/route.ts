@@ -18,6 +18,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return NextResponse.json({ error: resolved.error }, { status: 400 });
   }
   const { legendIds, primaryLegendId } = resolved;
+  if (legendIds.length === 0) {
+    return NextResponse.json(
+      { error: 'Pilih minimal 1 Legend aktif terlebih dahulu sebelum menjalankan deteksi.' },
+      { status: 400 },
+    );
+  }
   await db.query("UPDATE detection_jobs SET legend_id=$1, legend_ids=$2 WHERE id=$3", [
     primaryLegendId,
     legendIds.length > 0 ? legendIds : null,

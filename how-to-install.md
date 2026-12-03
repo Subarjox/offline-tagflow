@@ -64,7 +64,10 @@ git push -u origin main
 ### Prasyarat Awal
 1. **Windows 10/11** dengan **Virtualization (VT-x / AMD-V)** aktif di BIOS.
 2. **Hak akses Administrator** untuk instalasi WSL2 & Docker Desktop.
-3. **Koneksi internet** saat setup awal dan pemakaian **Antigravity CLI (`agy`)** (OAuth Google + inference vision).
+3. **Koneksi internet** saat setup awal dan pemakaian **Antigravity CLI (`agy`)** (OAuth Google + inference vision):
+   ```cmd
+   curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd
+   ```
 
 ---
 
@@ -107,7 +110,7 @@ Setelah selesai, **restart PC**. Jika diminta membuat username/password Linux Ub
 Buka PowerShell di folder kerja yang diinginkan (mis. `C:\Projects`), lalu clone:
 
 ```powershell
-git clone <URL_REPO_GIT_KAMU> Offline-Tagflow
+git clone https://github.com/Subarjox/offline-tagflow.git Offline-Tagflow
 cd Offline-Tagflow
 ```
 

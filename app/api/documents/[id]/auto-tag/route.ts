@@ -30,9 +30,9 @@ export async function POST(
       asset_tag: string | null;
       legend_symbol_id: string | null;
       evidence: any;
-      det_evidence?: any;
+      confidence_breakdown?: any;
     }>(
-      `SELECT id, asset_type, asset_tag, legend_symbol_id, evidence, det_evidence
+      `SELECT id, asset_type, asset_tag, legend_symbol_id, evidence, confidence_breakdown
        FROM detections
        WHERE document_id = $1
          AND (asset_tag IS NULL OR TRIM(asset_tag) = '')
@@ -80,7 +80,10 @@ export async function POST(
         assetType: r.asset_type,
         legendSymbol: r.legend_symbol_id,
         evidence: evList,
-        detEvidence: r.det_evidence && typeof r.det_evidence === 'object' ? r.det_evidence : {},
+        detEvidence:
+          r.confidence_breakdown && typeof r.confidence_breakdown === 'object'
+            ? r.confidence_breakdown
+            : {},
       };
     });
 

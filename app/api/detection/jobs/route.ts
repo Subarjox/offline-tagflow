@@ -93,8 +93,40 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { document_id, legend_id, legend_ids, project_id, detection_mode } = await request.json();
+  const { document_id, legend_id, legend_ids, project_id, detection_mode, custom_regions } = await request.json();
   if (!document_id) return NextResponse.json({ error: "document_id required" }, { status: 400 });
+
+  const { enqueueDetectionJob, getQueueStatus } = await import('@/lib/queue');
+  const qStatus = getQueueStatus();
+  if (qStatus.pending + qStatus.size > 0) {
+    return NextResponse.json(
+      { error: "Sedang ada 1 pekerjaan deteksi yang berjalan. Tunggu hingga selesai sebelum menjalankan file atau scan berikutnya." },
+      { status: 409 },
+    );
+  }
+
+  const parsedCustomRegions = Array.isArray(custom_regions)
+    ? custom_regions
+        .filter(
+          (r): r is { x: number; y: number; width: number; height: number; page?: number; label?: string } =>
+            Boolean(r && typeof r === 'object') &&
+            Number.isFinite(Number((r as Record<string, unknown>).x)) &&
+            Number.isFinite(Number((r as Record<string, unknown>).y)) &&
+            Number((r as Record<string, unknown>).width) >= 8 &&
+            Number((r as Record<string, unknown>).height) >= 8,
+        )
+        .slice(0, 20)
+        .map((r, idx) => ({
+          x: Math.max(0, Math.min(990, Number(r.x))),
+          y: Math.max(0, Math.min(990, Number(r.y))),
+          width: Math.max(8, Math.min(1000 - Math.max(0, Number(r.x)), Number(r.width))),
+          height: Math.max(8, Math.min(1000 - Math.max(0, Number(r.y)), Number(r.height))),
+          page: Number.isFinite(Number(r.page)) ? Math.max(1, Math.round(Number(r.page))) : 1,
+          label: typeof r.label === 'string' && r.label.trim() ? r.label.trim() : `screenshot #${idx + 1}`,
+        }))
+    : undefined;
+
+  const isRegionScreenshotMode = Boolean(parsedCustomRegions && parsedCustomRegions.length > 0);
   const id = uuidv4();
 
   const { resolveJobLegendIds } = await import('@/lib/job-legends');
@@ -103,30 +135,35 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: resolved.error }, { status: 400 });
   }
   const { legendIds, primaryLegendId } = resolved;
+  if (legendIds.length === 0) {
+    return NextResponse.json(
+      { error: 'Pilih minimal 1 Legend aktif terlebih dahulu sebelum menjalankan deteksi.' },
+      { status: 400 },
+    );
+  }
 
   const user = await getCurrentUser(request);
   const validDetectionMode = (detection_mode === 'full' || detection_mode === 'flow' || detection_mode === 'both')
     ? detection_mode as 'full' | 'flow' | 'both'
     : undefined;
 
-  // Cleanup: delete DETECTED/PENDING detections from previous jobs for this document.
-  // Confirmed (APPROVED) and Rejected detections are preserved — user already reviewed those.
-  // This prevents 473-detection inflation from 20+ repeated runs on the same document.
-  await db.query(
-    `DELETE FROM detections
-     WHERE document_id = $1
-       AND review_status = 'PENDING'
-       AND detection_status = 'DETECTED'`,
-    [document_id]
-  );
+  // Full-page run replaces prior unreviewed DETECTED/PENDING detections.
+  // Region-Screenshot mode preserves existing detections and adds/deduplicates only inside selected boxes.
+  if (!isRegionScreenshotMode) {
+    await db.query(
+      `DELETE FROM detections
+       WHERE document_id = $1
+         AND review_status = 'PENDING'
+         AND detection_status = 'DETECTED'`,
+      [document_id]
+    );
+  }
 
   await db.query(
     "INSERT INTO detection_jobs (id, document_id, legend_id, legend_ids, project_id, status, progress_pct, user_id) VALUES ($1,$2,$3,$4,$5,'PENDING',0,$6)",
     [id, document_id, primaryLegendId, legendIds.length > 0 ? legendIds : null, project_id ?? null, user?.id ?? null],
   );
-  // Use singleton queue — avoids creating a new Redis connection per request
-  const { enqueueDetectionJob } = await import('@/lib/queue');
-  const enqueued = await enqueueDetectionJob(id, primaryLegendId, legendIds, validDetectionMode);
+  const enqueued = await enqueueDetectionJob(id, primaryLegendId, legendIds, validDetectionMode, parsedCustomRegions);
   if (!enqueued) {
     console.warn(`[detection] Redis unavailable, job ${id} left as PENDING — worker will recover on startup`);
   }

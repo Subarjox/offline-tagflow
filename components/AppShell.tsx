@@ -8,6 +8,7 @@ import Header from '@/components/Header';
 import Breadcrumbs from '@/components/Breadcrumbs';
 import ThemeToggle from '@/components/ThemeToggle';
 import { useUser } from '@/components/UserContext';
+import { Toaster } from '@/components/ui/Toast';
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -201,6 +202,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
         <div style={{ flex: 1, minWidth: 0, width: '100%' }}>{children}</div>
       </main>
+      <Toaster />
     </div>
   );
 }

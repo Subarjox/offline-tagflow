@@ -3,11 +3,12 @@ import db from '@/lib/db';
 import { getCurrentUser, isPrivileged } from '@/lib/auth';
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
   try {
+    const user = await getCurrentUser(request);
     const result = await db.query(
       `SELECT p.*,
          u.name AS owner_name,
@@ -22,7 +23,11 @@ export async function GET(
       [id]
     );
     if (result.rows.length === 0) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    return NextResponse.json(result.rows[0]);
+    const project = result.rows[0];
+    if (project.visibility === 'PRIVATE' && project.owner_id && project.owner_id !== user?.id) {
+      return NextResponse.json({ error: 'Proyek privat hanya dapat diakses oleh pemiliknya' }, { status: 403 });
+    }
+    return NextResponse.json(project);
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     console.error("[projects/[id] GET]", msg);
