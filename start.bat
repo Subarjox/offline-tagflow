@@ -159,7 +159,7 @@ if errorlevel 1 (
             )
             if "!STARTED_LEGACY!"=="0" (
                 if exist "docker-compose.yml" (
-                    echo       Menjalankan docker compose up -d ^(inisialisasi pertama dapat memakan waktu 10-20 detik^)...
+                    echo       Menjalankan docker compose up -d ^(unduh image / init awal dapat memakan waktu^)...
                     docker compose up -d
                 ) else (
                     docker start offline_tagflow_db >nul 2>nul
@@ -169,7 +169,8 @@ if errorlevel 1 (
             echo       [INFO] Docker Desktop terpasang tetapi belum berjalan.
         )
     )
-    powershell -NoProfile -Command "for($i=0;$i -lt 20;$i++){ $c = New-Object System.Net.Sockets.TcpClient; try { $ar = $c.BeginConnect('%DB_HOST%', %DB_PORT%, $null, $null); if($ar.AsyncWaitHandle.WaitOne(1000, $false) -and $c.Connected){ $c.Close(); exit 0 } } catch {} finally { $c.Close() }; Start-Sleep -Seconds 1 }; exit 1" >nul 2>nul
+    echo       Menunggu database siap menerima koneksi ^(maks. 60 detik^)...
+    powershell -NoProfile -Command "for($i=0;$i -lt 60;$i++){ $c = New-Object System.Net.Sockets.TcpClient; try { $ar = $c.BeginConnect('%DB_HOST%', %DB_PORT%, $null, $null); if($ar.AsyncWaitHandle.WaitOne(500, $false) -and $c.Connected){ $c.Close(); exit 0 } } catch {} finally { $c.Close() }; Start-Sleep -Seconds 1 }; exit 1" >nul 2>nul
     if errorlevel 1 (
         echo.
         echo [ERROR] Database PostgreSQL di %DB_HOST%:%DB_PORT% tidak dapat dihubungi
