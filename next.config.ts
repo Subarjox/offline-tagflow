@@ -24,8 +24,12 @@ const nextConfig: NextConfig = {
 
 const defaultAllowedDevOrigins = [
   '192.168.68.86',
-  'skirt-delicate-starship.ngrok-free.dev',
   'localhost',
+  'coconut-enforcer-footing.ngrok-free.dev',
+  'skirt-delicate-starship.ngrok-free.dev',
+  '*.ngrok-free.dev',
+  '*.ngrok-free.app',
+  '*.ngrok.io',
 ];
 
 const envAllowedDevOrigins = (process.env.ALLOWED_DEV_ORIGINS || '')
