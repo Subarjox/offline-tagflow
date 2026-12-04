@@ -10,7 +10,7 @@ import path from 'path';
 import fs from 'fs';
 import sharp, { type OverlayOptions } from 'sharp';
 import { getAiConfig } from '@/lib/ai-config';
-import { runAntigravityHeadless, resolveValidAgyModel } from '@/lib/antigravity-headless-client';
+import { runAntigravityHeadless, resolveValidAgyModel, AgyFatalError } from '@/lib/antigravity-headless-client';
 import {
   buildRegions,
   regionPixelRect,
@@ -191,6 +191,9 @@ async function runLegendAgyWithDiskRecovery(opts: {
       if (diskArr) items = diskArr;
       break;
     } catch (err) {
+      if (err instanceof AgyFatalError) {
+        throw err;
+      }
       const diskArr = readValidDiskJsonArray(opts.diskJsonPath, opts.arrayKey);
       if (diskArr) {
         items = diskArr;
@@ -199,7 +202,8 @@ async function runLegendAgyWithDiskRecovery(opts: {
       }
       const msg = err instanceof Error ? err.message : String(err);
       if (attempt === 1) {
-        console.warn(`[legend-extract] ${opts.contextLabel} attempt 1 failed (${msg}), retrying once...`);
+        console.warn(`[legend-extract] ${opts.contextLabel} attempt 1 failed (${msg}), waiting 3.5s before retry...`);
+        await new Promise((r) => setTimeout(r, 3500));
         continue;
       }
       console.error(`[legend-extract] ${opts.contextLabel} skipped after 2 attempts: ${msg}`);

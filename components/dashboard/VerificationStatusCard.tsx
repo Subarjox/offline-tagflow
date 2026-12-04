@@ -11,7 +11,18 @@ interface VerificationStatusCardProps {
   rejectedCount?: number;
   quota?: {
     provider?: string;
-    data?: { balance?: string | number; currency?: string };
+    data?: {
+      balance?: string | number;
+      currency?: string;
+      agyUsage?: {
+        available?: boolean;
+        fiveHourPct?: number | null;
+        weeklyPct?: number | null;
+        isExhausted?: boolean;
+        isFullScanBlocked?: boolean;
+        isLow?: boolean;
+      };
+    };
     message?: string;
   } | null;
 }
@@ -154,11 +165,25 @@ export default function VerificationStatusCard({
               {quota.provider || 'Active'}
             </strong>
           </div>
-          {quota.data?.balance !== undefined && (
+          {quota.data?.agyUsage?.available ? (
+            <span
+              style={{
+                fontWeight: 600,
+                color: quota.data.agyUsage.isExhausted
+                  ? 'var(--danger)'
+                  : quota.data.agyUsage.isFullScanBlocked || quota.data.agyUsage.isLow
+                  ? 'var(--warning)'
+                  : 'var(--foreground)',
+              }}
+              title={quota.message || undefined}
+            >
+              5j {quota.data.agyUsage.fiveHourPct ?? '-'}% · 7h {quota.data.agyUsage.weeklyPct ?? '-'}%
+            </span>
+          ) : quota.data?.balance !== undefined ? (
             <span style={{ fontWeight: 600, color: 'var(--foreground)' }}>
               {quota.data.balance} {quota.data.currency ?? 'Tokens'}
             </span>
-          )}
+          ) : null}
         </div>
       )}
     </Card>

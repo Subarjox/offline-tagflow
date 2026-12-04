@@ -122,6 +122,19 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const { getAgyUsage } = await import('@/lib/antigravity-headless-client');
+    const agyUsage = await getAgyUsage(true);
+    if (agyUsage.available && agyUsage.isFullScanBlocked) {
+      return NextResponse.json(
+        {
+          error: agyUsage.fullScanBlockedMessage || 'Kuota Antigravity CLI <= 5%. Tunggu reset sebelum memindai legend.',
+          quotaExceeded: true,
+          usage: agyUsage,
+        },
+        { status: 429 },
+      );
+    }
+
     const legendId = uuidv4();
     await saveFile(`legend-${legendId}.pdf`, buf);
     await db.query("INSERT INTO legends (id, name, description, status) VALUES ($1,$2,$3,'DRAFT')", [legendId, name, `Imported from ${file.name}`]);

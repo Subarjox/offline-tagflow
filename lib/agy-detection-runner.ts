@@ -23,6 +23,9 @@ import {
   runAntigravityHeadless,
   resolveValidAgyModel,
   AgyCancelledError,
+  AgyFatalError,
+  getAgyUsage,
+  clearAgyUsageCache,
 } from '@/lib/antigravity-headless-client';
 import {
   buildRegions,
@@ -332,11 +335,31 @@ export async function runAgyDetectionJob(
   },
 ): Promise<void> {
   const signal = opts?.signal;
+  const jobAbortController = new AbortController();
+  const onParentAbort = () => jobAbortController.abort();
+  if (signal) {
+    if (signal.aborted) jobAbortController.abort();
+    else signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const runnerSignal = jobAbortController.signal;
   console.log(`[agy-runner] Starting job ${jobId}...`);
 
   try {
     if (signal?.aborted) {
       throw new AgyCancelledError();
+    }
+
+    // Pre-flight quota check: Full Scan blocked at <= 5%, Region Screenshot blocked at <= 2%
+    const preUsage = await getAgyUsage(true);
+    const isCustomModePre = (opts?.customRegions?.length ?? 0) > 0;
+    const preBlocked = isCustomModePre
+      ? preUsage.isExhausted || ((opts?.customRegions?.length ?? 0) > 2 && preUsage.isFullScanBlocked)
+      : preUsage.isFullScanBlocked;
+    if (preUsage.available && preBlocked) {
+      throw new AgyFatalError(
+        'QUOTA_EXCEEDED',
+        preUsage.fullScanBlockedMessage || preUsage.exhaustedMessage || 'Kuota Antigravity CLI tidak mencukupi untuk scan ini.',
+      );
     }
 
     // 1. Mark status PROCESSING (unless already cancelled)
@@ -502,10 +525,11 @@ export async function runAgyDetectionJob(
       let nonEmptyRegions = 0;
       let failedRegions = 0;
       let lastRegionError = '';
+      let fatalRegionError: AgyFatalError | null = null;
 
       const regionTasks = regions.map((region, rIdx) =>
         regionQueue.add(async () => {
-          if (signal?.aborted) return;
+          if (runnerSignal.aborted || fatalRegionError) return;
 
           const cropped = await cropRegionToBuffer(rendered.png, region, {
             minWidth: tuning.regions.cropMinWidth,
@@ -562,7 +586,7 @@ Then reply "REGION_SAVED".`;
           let regionSucceeded = false;
 
           for (let attempt = 1; attempt <= 2; attempt++) {
-            if (signal?.aborted) return;
+            if (runnerSignal.aborted || fatalRegionError) return;
             try {
               agyRes = await runAntigravityHeadless({
                 prompt,
@@ -570,7 +594,7 @@ Then reply "REGION_SAVED".`;
                 effort: activeEffort,
                 timeoutMs: 360_000,
                 logLabel: `detection-p${page}-r${rIdx}`,
-                signal,
+                signal: runnerSignal,
               });
               const diskRecovered = readValidDiskDetections(regionJsonDiskPath);
               if (diskRecovered) {
@@ -580,8 +604,16 @@ Then reply "REGION_SAVED".`;
               regionSucceeded = true;
               break;
             } catch (regionErr) {
+              if (regionErr instanceof AgyFatalError) {
+                if (!fatalRegionError) fatalRegionError = regionErr;
+                jobAbortController.abort();
+                return;
+              }
               if (regionErr instanceof AgyCancelledError || signal?.aborted) {
                 throw regionErr;
+              }
+              if (runnerSignal.aborted && fatalRegionError) {
+                return;
               }
               const errMsg = regionErr instanceof Error ? regionErr.message : String(regionErr);
               const diskRecovered = readValidDiskDetections(regionJsonDiskPath);
@@ -594,8 +626,9 @@ Then reply "REGION_SAVED".`;
                 break;
               }
               lastRegionError = errMsg;
-              if (attempt === 1 && !signal?.aborted) {
-                console.warn(`[agy-runner] Region ${rIdx} attempt 1 failed (${errMsg}), retrying once...`);
+              if (attempt === 1 && !runnerSignal.aborted && !fatalRegionError) {
+                console.warn(`[agy-runner] Region ${rIdx} attempt 1 failed (${errMsg}), waiting 4s before retry...`);
+                await new Promise((r) => setTimeout(r, 4000));
                 continue;
               }
               failedRegions += 1;
@@ -603,7 +636,7 @@ Then reply "REGION_SAVED".`;
             }
           }
 
-          if (signal?.aborted) return;
+          if (runnerSignal.aborted || fatalRegionError) return;
 
           completedRegions += 1;
           const overallProgress = Math.round(
@@ -709,6 +742,9 @@ Then reply "REGION_SAVED".`;
       await Promise.all(regionTasks);
       if (signal?.aborted) {
         throw new AgyCancelledError();
+      }
+      if (fatalRegionError) {
+        throw fatalRegionError;
       }
       const statusCheck = await db.query<{ status: string }>('SELECT status FROM detection_jobs WHERE id=$1', [jobId]);
       if (statusCheck.rows[0]?.status === 'CANCELLED') {
@@ -900,5 +936,8 @@ Then reply "REGION_SAVED".`;
       "UPDATE detection_jobs SET status='FAILED', error_detail=$1, completed_at=NOW() WHERE id=$2 AND status <> 'CANCELLED'",
       [errorMsg.slice(0, 2000), jobId],
     );
+  } finally {
+    if (signal) signal.removeEventListener('abort', onParentAbort);
+    clearAgyUsageCache();
   }
 }

@@ -4,15 +4,63 @@
  * Bridge to invoke Antigravity CLI (`agy`) headlessly via Node.js child_process.
  * Now equipped with live console streaming, persistent disk logging, and execution audit.
  */
-import { spawn, execSync } from 'child_process';
+import { spawn, execSync, execFile } from 'child_process';
+import { promisify } from 'util';
 import path from 'path';
 import fs from 'fs';
+
+const execFileAsync = promisify(execFile);
 
 export class AgyCancelledError extends Error {
   constructor(message = 'Antigravity Headless cancelled by user') {
     super(message);
     this.name = 'AgyCancelledError';
   }
+}
+
+export type AgyFatalErrorCode =
+  | 'QUOTA_EXCEEDED'
+  | 'RATE_LIMITED'
+  | 'AUTH_EXPIRED'
+  | 'INVALID_MODEL'
+  | 'BINARY_MISSING';
+
+export class AgyFatalError extends Error {
+  readonly code: AgyFatalErrorCode;
+  constructor(code: AgyFatalErrorCode, message: string) {
+    super(message);
+    this.name = 'AgyFatalError';
+    this.code = code;
+  }
+}
+
+export interface AgyUsageBucket {
+  id: string;
+  name: string;
+  window: '5h' | 'weekly' | string;
+  remainingFraction: number;
+  remainingPct: number;
+  resetTime: string | null;
+  description: string;
+}
+
+export const AGY_REGION_BLOCK_FRACTION = 0.02; // 2% hard stop (even small Region-Screenshot)
+export const AGY_FULL_BLOCK_FRACTION = 0.05;   // 5% stop for Full Detection & Legend scans
+export const AGY_LOW_WARN_FRACTION = 0.20;     // 20% low-quota warning
+
+export interface AgyUsageResult {
+  available: boolean;
+  buckets: AgyUsageBucket[];
+  fiveHourPct: number | null;
+  weeklyPct: number | null;
+  minRemainingPct: number | null;
+  isExhausted: boolean;
+  isFullScanBlocked: boolean;
+  isLow: boolean;
+  exhaustedMessage: string | null;
+  fullScanBlockedMessage: string | null;
+  warningMessage: string | null;
+  checkedAt: string;
 }
 
 export interface AntigravityPromptOptions {
@@ -114,6 +162,7 @@ export async function getAvailableAgyModels(force = false): Promise<{
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
+      timeout: 8000,
     });
     const models = parseAgyModelsOutput(modelsOutput);
     agyModelCache = { authenticated: true, models, at: Date.now() };
@@ -165,6 +214,7 @@ export async function getAgyStatus(): Promise<AgyStatusResult> {
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
+      timeout: 8000,
     }).trim();
     if (verOutput) {
       installed = true;
@@ -191,6 +241,193 @@ export async function getAgyStatus(): Promise<AgyStatusResult> {
     models,
     binaryPath: installed ? binary : null,
   };
+}
+
+const AGY_USAGE_CACHE_TTL_MS = 60_000;
+let agyUsageCache: { result: AgyUsageResult; at: number } | null = null;
+
+export function clearAgyUsageCache(): void {
+  agyUsageCache = null;
+}
+
+function formatResetTimeId(iso: string | null): string {
+  if (!iso) return 'waktu reset berikutnya';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString('id-ID', {
+      timeZone: 'Asia/Jakarta',
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    }) + ' WIB';
+  } catch {
+    return iso;
+  }
+}
+
+/**
+ * Inspect Antigravity CLI account quota (`agy usage --json`) asynchronously with 8s timeout.
+ */
+export async function getAgyUsage(force = false): Promise<AgyUsageResult> {
+  if (!force && agyUsageCache && Date.now() - agyUsageCache.at < AGY_USAGE_CACHE_TTL_MS) {
+    return agyUsageCache.result;
+  }
+
+  const binary = getAgyBinaryPath();
+  const checkedAt = new Date().toISOString();
+  try {
+    const { stdout } = await execFileAsync(binary, ['usage', '--json'], {
+      encoding: 'utf-8',
+      windowsHide: true,
+      timeout: 8000,
+    });
+    const parsed = JSON.parse(stdout.trim()) as {
+      status?: string;
+      command?: {
+        data?: {
+          groups?: Array<{
+            buckets?: Array<{
+              id?: string;
+              name?: string;
+              window?: string;
+              remaining_fraction?: number;
+              reset_time?: string;
+              description?: string;
+            }>;
+          }>;
+        };
+      };
+    };
+
+    const rawBuckets = parsed?.command?.data?.groups?.flatMap((g) => g.buckets ?? []) ?? [];
+    const buckets: AgyUsageBucket[] = rawBuckets
+      .filter((b) => typeof b.remaining_fraction === 'number')
+      .map((b) => {
+        const frac = Math.max(0, Math.min(1, Number(b.remaining_fraction)));
+        return {
+          id: String(b.id || b.window || 'bucket'),
+          name: String(b.name || b.window || 'Quota'),
+          window: String(b.window || ''),
+          remainingFraction: frac,
+          remainingPct: Math.round(frac * 100),
+          resetTime: b.reset_time ? String(b.reset_time) : null,
+          description: String(b.description || ''),
+        };
+      });
+
+    if (buckets.length === 0) {
+      const emptyRes: AgyUsageResult = {
+        available: false,
+        buckets: [],
+        fiveHourPct: null,
+        weeklyPct: null,
+        minRemainingPct: null,
+        isExhausted: false,
+        isFullScanBlocked: false,
+        isLow: false,
+        exhaustedMessage: null,
+        fullScanBlockedMessage: null,
+        warningMessage: null,
+        checkedAt,
+      };
+      agyUsageCache = { result: emptyRes, at: Date.now() };
+      return emptyRes;
+    }
+
+    const fiveHour = buckets.find((b) => b.window === '5h' || b.id.includes('5h'));
+    const weekly = buckets.find((b) => b.window === 'weekly' || b.id.includes('weekly'));
+    const minBucket = [...buckets].sort((a, b) => a.remainingFraction - b.remainingFraction)[0];
+
+    const isExhausted = minBucket.remainingFraction <= AGY_REGION_BLOCK_FRACTION;
+    const isFullScanBlocked = minBucket.remainingFraction <= AGY_FULL_BLOCK_FRACTION;
+    const isLow = !isExhausted && minBucket.remainingFraction <= AGY_LOW_WARN_FRACTION;
+
+    const resetStr = formatResetTimeId(minBucket.resetTime);
+    const exhaustedMessage = isExhausted
+      ? `Kuota Antigravity CLI hampir habis (${minBucket.name}: ${minBucket.remainingPct}% <= 2%). Semua scan dikunci untuk menghindari limit/abuse — reset pada ${resetStr}.`
+      : null;
+
+    const fullScanBlockedMessage = isExhausted
+      ? exhaustedMessage
+      : isFullScanBlocked
+      ? `Kuota Antigravity CLI sisa ${minBucket.remainingPct}% (${minBucket.name}, reset ${resetStr}). Full Scan & Scan Legend dikunci pada <= 5% — gunakan Region Screenshot (maks. 2 kotak) sampai kuota reset.`
+      : null;
+
+    const warningMessage = isLow
+      ? `Peringatan: Kuota Antigravity CLI menipis (${minBucket.name}: ${minBucket.remainingPct}%, reset ${resetStr}). Utamakan Region Screenshot agar hemat kuota.`
+      : null;
+
+    const result: AgyUsageResult = {
+      available: true,
+      buckets,
+      fiveHourPct: fiveHour ? fiveHour.remainingPct : null,
+      weeklyPct: weekly ? weekly.remainingPct : null,
+      minRemainingPct: minBucket.remainingPct,
+      isExhausted,
+      isFullScanBlocked,
+      isLow,
+      exhaustedMessage,
+      fullScanBlockedMessage,
+      warningMessage,
+      checkedAt,
+    };
+    agyUsageCache = { result, at: Date.now() };
+    return result;
+  } catch {
+    const fallback: AgyUsageResult = {
+      available: false,
+      buckets: [],
+      fiveHourPct: null,
+      weeklyPct: null,
+      minRemainingPct: null,
+      isExhausted: false,
+      isFullScanBlocked: false,
+      isLow: false,
+      exhaustedMessage: null,
+      fullScanBlockedMessage: null,
+      warningMessage: null,
+      checkedAt,
+    };
+    agyUsageCache = { result: fallback, at: Date.now() };
+    return fallback;
+  }
+}
+
+export function classifyAgyFatalError(rawText: string): AgyFatalError | null {
+  const text = rawText.trim();
+  if (!text) return null;
+  if (/(?:quota|resource[_\s-]*exhausted|usage limit|weekly limit|five[- ]?hour limit|limit exceeded|out of quota|credit exhausted|allowance)/i.test(text)) {
+    clearAgyUsageCache();
+    return new AgyFatalError(
+      'QUOTA_EXCEEDED',
+      `Kuota Antigravity CLI habis / melebihi batas pemakaian (${text.slice(0, 220)}). Tunggu reset kuota atau login dengan akun Google lain.`,
+    );
+  }
+  if (/(?:\b429\b|rate[_\s-]*limit|too many requests)/i.test(text)) {
+    clearAgyUsageCache();
+    return new AgyFatalError(
+      'RATE_LIMITED',
+      `Antigravity CLI terkena rate limit (429): ${text.slice(0, 220)}. Beri jeda beberapa menit sebelum scan ulang.`,
+    );
+  }
+  if (/(?:unauthenticated|not authenticated|not logged in|login required|unauthorized|\b401\b|invalid credentials)/i.test(text)) {
+    return new AgyFatalError(
+      'AUTH_EXPIRED',
+      `Sesi login Antigravity CLI belum aktif / kedaluwarsa. Jalankan "agy" untuk login ulang dengan Akun Google.`,
+    );
+  }
+  if (/invalid model selection/i.test(text)) {
+    return new AgyFatalError('INVALID_MODEL', text.slice(0, 240));
+  }
+  if (/\bENOENT\b/i.test(text)) {
+    return new AgyFatalError(
+      'BINARY_MISSING',
+      'Antigravity CLI (agy) tidak ditemukan di sistem. Pastikan agy sudah terpasang.',
+    );
+  }
+  return null;
 }
 
 /**
@@ -289,9 +526,12 @@ export async function runAntigravityHeadless(
       resolve(val);
     };
 
-    // Pipe the prompt cleanly via standard input
-    child.stdin.write(prompt);
-    child.stdin.end();
+    // Pipe the prompt cleanly via standard input (guard EPIPE if child exits immediately)
+    child.stdin.on('error', () => {});
+    try {
+      child.stdin.write(prompt);
+      child.stdin.end();
+    } catch {}
 
     child.stdout.on('data', (chunk) => {
       const str = chunk.toString();
@@ -342,7 +582,7 @@ export async function runAntigravityHeadless(
       if (code !== 0 && !stdout.trim()) {
         const errMsg = `Antigravity CLI exited with code ${code}. Stderr: ${stderr.slice(0, 500)}`;
         console.error(`[agy] ${errMsg}`);
-        return failOnce(new Error(errMsg));
+        return failOnce(classifyAgyFatalError(`${errMsg}\n${stderr}`) ?? new Error(errMsg));
       }
 
       try {
@@ -354,7 +594,7 @@ export async function runAntigravityHeadless(
             rawJson.error || stderr.trim() || `Antigravity CLI returned status=${rawJson.status} (exit=${code})`,
           );
           console.error(`[agy] Failed: ${cliErr}`);
-          return failOnce(new Error(cliErr));
+          return failOnce(classifyAgyFatalError(`${cliErr}\n${stderr}`) ?? new Error(cliErr));
         }
 
         let parsedJson: unknown = null;
@@ -395,7 +635,7 @@ export async function runAntigravityHeadless(
       console.error(`[agy] ${spawnErr}`);
       fs.appendFileSync(logFilePath, `\n[SPAWN ERROR] ${spawnErr}\n`);
       fs.appendFileSync(latestLogPath, `\n[SPAWN ERROR] ${spawnErr}\n`);
-      failOnce(new Error(spawnErr));
+      failOnce(classifyAgyFatalError(spawnErr) ?? new Error(spawnErr));
     });
   });
 }

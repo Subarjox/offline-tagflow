@@ -1,6 +1,7 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { pool } from '@/lib/db';
 import { getTuning } from '@/lib/tuning';
+import { getAgyUsage } from '@/lib/antigravity-headless-client';
 
 async function getDeepSeekQuota(apiKey: string) {
   const { deepseekBaseUrl, listTimeoutMs } = (await getTuning()).model;
@@ -25,20 +26,25 @@ async function getDeepSeekQuota(apiKey: string) {
   return null;
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
+    const force = req.nextUrl.searchParams.get('force') === 'true';
     const result = await pool.query('SELECT ai_provider, gemini_api_key, deepseek_api_key FROM settings WHERE id = 1');
     const row = result.rows[0];
-    const provider = row?.ai_provider || 'gemini';
+    const provider = row?.ai_provider || 'agy_headless';
 
-    let data = null;
-    let message = `Active provider: ${provider}. Configure API keys in Settings to see quota.`;
+    let data: Record<string, unknown> | null = null;
+    let message = `Active provider: ${provider}.`;
 
-    if (provider === 'deepseek' && row?.deepseek_api_key) {
-       data = await getDeepSeekQuota(row.deepseek_api_key);
-       message = data ? '' : 'Could not fetch DeepSeek balance.';
+    if (provider === 'agy_headless') {
+      const agyUsage = await getAgyUsage(force);
+      data = { agyUsage };
+      message = agyUsage.fullScanBlockedMessage || agyUsage.warningMessage || '';
+    } else if (provider === 'deepseek' && row?.deepseek_api_key) {
+      data = await getDeepSeekQuota(row.deepseek_api_key);
+      message = data ? '' : 'Could not fetch DeepSeek balance.';
     } else if (provider === 'gemini') {
-       message = 'Gemini quota must be tracked per-API-key via the Google Cloud Console.';
+      message = 'Gemini quota must be tracked per-API-key via the Google Cloud Console.';
     }
 
     return NextResponse.json({ provider, data, message });

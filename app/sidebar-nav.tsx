@@ -19,7 +19,23 @@ import {
   User as UserIcon,
   Users,
   X,
+  RefreshCw,
+  Download,
 } from 'lucide-react';
+import { toast } from '@/components/ui/Toast';
+
+interface SystemVersionStatus {
+  localVersion: string;
+  localCommitShort: string | null;
+  remoteVersion: string | null;
+  remoteCommitShort: string | null;
+  remoteCommitMessage: string | null;
+  isGitRepo: boolean;
+  hasLocalChanges: boolean;
+  updateAvailable: boolean;
+  localAhead: boolean;
+  checkError: string | null;
+}
 
 const MENU_ITEMS = [
   { href: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -36,6 +52,102 @@ export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
   const pathname = usePathname();
   const router = useRouter();
   const { user, loading, refreshUser } = useUser();
+  const [versionInfo, setVersionInfo] = React.useState<SystemVersionStatus | null>(null);
+  const [checkingVersion, setCheckingVersion] = React.useState(false);
+  const [updating, setUpdating] = React.useState(false);
+  const [updateMessage, setUpdateMessage] = React.useState(
+    'Mematikan server sementara, menarik pembaruan dari GitHub, dan menyalakan ulang aplikasi...'
+  );
+
+  const fetchVersionStatus = React.useCallback(async (force = false) => {
+    setCheckingVersion(true);
+    try {
+      const res = await fetch(`/api/system/version${force ? '?force=true' : ''}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const data: SystemVersionStatus = await res.json();
+      setVersionInfo(data);
+      if (force) {
+        if (data.checkError) {
+          toast.error(`Gagal cek update: ${data.checkError}`);
+        } else if (data.updateAvailable) {
+          toast.info(`Update tersedia: v${data.remoteVersion || data.remoteCommitShort}`);
+        } else {
+          toast.success('Aplikasi sudah versi terbaru.');
+        }
+      }
+    } catch {
+      if (force) {
+        toast.error('Gagal memeriksa pembaruan ke GitHub.');
+      }
+    } finally {
+      setCheckingVersion(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (!loading && user) {
+      void fetchVersionStatus(false);
+    }
+  }, [loading, user, fetchVersionStatus]);
+
+  const handleStartUpdate = async () => {
+    if (!versionInfo || updating) return;
+    const targetLabel = versionInfo.remoteVersion
+      ? `v${versionInfo.remoteVersion} (${versionInfo.remoteCommitShort ?? 'latest'})`
+      : versionInfo.remoteCommitShort ?? 'terbaru';
+    const warningText = versionInfo.hasLocalChanges
+      ? '\n\nPERHATIAN: Terdeteksi perubahan lokal yang belum di-commit. Pastikan tidak ada perubahan penting yang bentrok.'
+      : '';
+    const confirmed = window.confirm(
+      `Mulai auto-update ke ${targetLabel}?\n\nServer akan dimatikan sebentar, cache Next.js dibersihkan, lalu dinyalakan ulang otomatis.${warningText}`
+    );
+    if (!confirmed) return;
+
+    setUpdating(true);
+    setUpdateMessage('Mengirim perintah update ke server...');
+    try {
+      const res = await fetch('/api/system/update', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setUpdating(false);
+        toast.error(data.error || 'Gagal memulai auto-update.');
+        return;
+      }
+
+      setUpdateMessage(
+        data.message || 'Server sedang dimatikan dan diperbarui dari GitHub. Mohon tunggu...'
+      );
+
+      // Wait briefly for the server process to terminate before polling /api/health
+      await new Promise((r) => setTimeout(r, 4000));
+
+      let attempts = 0;
+      const maxAttempts = 60; // ~120s
+      while (attempts < maxAttempts) {
+        attempts += 1;
+        setUpdateMessage(`Menunggu server menyala kembali... (${attempts * 2} detik)`);
+        try {
+          const healthRes = await fetch('/api/health', { cache: 'no-store' });
+          if (healthRes.ok) {
+            setUpdateMessage('Server sudah aktif kembali! Memuat ulang halaman...');
+            window.location.reload();
+            return;
+          }
+        } catch {
+          // Server is restarting; keep polling
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+
+      setUpdating(false);
+      toast.error('Server belum merespons setelah 2 menit. Coba muat ulang halaman secara manual.');
+    } catch {
+      setUpdating(false);
+      toast.error('Koneksi gagal saat memulai update.');
+    }
+  };
   const [engineInfo, setEngineInfo] = React.useState<{ provider: string; model: string }>({
     provider: 'AI Engine',
     model: '',
@@ -313,6 +425,161 @@ export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
         </Link>
       </div>
 
+      {/* App Version & Auto-Update Status */}
+      {user && (
+        <div
+          style={{
+            marginTop: 10,
+            padding: '8px 10px',
+            background: versionInfo?.updateAvailable
+              ? 'rgba(59, 130, 246, 0.14)'
+              : 'rgba(255, 255, 255, 0.05)',
+            border: versionInfo?.updateAvailable
+              ? '1px solid rgba(96, 165, 250, 0.45)'
+              : '1px solid rgba(255, 255, 255, 0.08)',
+            borderRadius: 10,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 700,
+                  color: '#FFFFFF',
+                  fontFamily: 'monospace',
+                }}
+              >
+                v{versionInfo?.localVersion ?? '...'}
+              </span>
+              {versionInfo?.localCommitShort && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    color: 'rgba(255, 255, 255, 0.5)',
+                    fontFamily: 'monospace',
+                  }}
+                >
+                  #{versionInfo.localCommitShort}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => fetchVersionStatus(true)}
+              disabled={checkingVersion || updating}
+              title={
+                versionInfo?.checkError
+                  ? `Error cek update: ${versionInfo.checkError}`
+                  : 'Cek update dari GitHub'
+              }
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '3px 7px',
+                borderRadius: 6,
+                border: '1px solid rgba(255, 255, 255, 0.14)',
+                background: 'rgba(255, 255, 255, 0.06)',
+                color: 'rgba(255, 255, 255, 0.85)',
+                fontSize: 10,
+                fontWeight: 600,
+                cursor: checkingVersion || updating ? 'not-allowed' : 'pointer',
+              }}
+            >
+              <RefreshCw
+                size={11}
+                style={checkingVersion ? { animation: 'spin 1s linear infinite' } : undefined}
+              />
+              <span>Cek</span>
+            </button>
+          </div>
+
+          {versionInfo?.updateAvailable ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+              }}
+            >
+              <span
+                title={versionInfo.remoteCommitMessage ?? undefined}
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  color: '#93C5FD',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                Update v{versionInfo.remoteVersion || versionInfo.remoteCommitShort}
+              </span>
+              {user.role === 'SUPERADMIN' ? (
+                <button
+                  type="button"
+                  onClick={handleStartUpdate}
+                  disabled={updating}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '4px 8px',
+                    borderRadius: 6,
+                    border: 'none',
+                    background: '#2563EB',
+                    color: '#FFFFFF',
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    cursor: updating ? 'not-allowed' : 'pointer',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Download size={11} />
+                  <span>Update</span>
+                </button>
+              ) : (
+                <span style={{ fontSize: 10, color: 'rgba(255,255,255,0.6)' }}>
+                  Hubungi Admin
+                </span>
+              )}
+            </div>
+          ) : (
+            <div
+              style={{
+                fontSize: 10,
+                color: versionInfo?.checkError
+                  ? '#FCA5A5'
+                  : versionInfo?.localAhead
+                    ? '#FCD34D'
+                    : 'rgba(255, 255, 255, 0.48)',
+              }}
+            >
+              {checkingVersion
+                ? 'Memeriksa GitHub...'
+                : versionInfo?.checkError
+                  ? 'Offline / gagal cek GitHub'
+                  : versionInfo?.localAhead
+                    ? 'Lokal lebih baru (belum di-push)'
+                    : 'Sudah versi terbaru'}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* User Account / Auth Section */}
       <div
         style={{
@@ -418,6 +685,40 @@ export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
           </Link>
         )}
       </div>
+
+      {updating && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 99999,
+            background: 'rgba(15, 23, 42, 0.9)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 24,
+            textAlign: 'center',
+            color: '#FFFFFF',
+          }}
+        >
+          <RefreshCw
+            size={36}
+            style={{
+              color: '#60A5FA',
+              marginBottom: 16,
+              animation: 'spin 1s linear infinite',
+            }}
+          />
+          <h2 style={{ fontSize: 18, fontWeight: 700, margin: '0 0 8px' }}>
+            Memperbarui Offline-Tagflow...
+          </h2>
+          <p style={{ fontSize: 13, color: '#CBD5E1', maxWidth: 420, margin: 0 }}>
+            {updateMessage}
+          </p>
+        </div>
+      )}
     </div>
   );
 }

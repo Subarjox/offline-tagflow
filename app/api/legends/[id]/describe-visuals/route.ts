@@ -84,6 +84,19 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       return NextResponse.json({ error: 'Built-in legends cannot be modified.' }, { status: 403 });
     }
 
+    const { getAgyUsage } = await import('@/lib/antigravity-headless-client');
+    const agyUsage = await getAgyUsage(true);
+    if (agyUsage.available && agyUsage.isFullScanBlocked) {
+      return NextResponse.json(
+        {
+          error: agyUsage.fullScanBlockedMessage || 'Kuota Antigravity CLI <= 5%. Tunggu reset sebelum menganalisis visual legend.',
+          quotaExceeded: true,
+          usage: agyUsage,
+        },
+        { status: 429 },
+      );
+    }
+
     const onlyMissing = req.nextUrl.searchParams.get('only_missing') === 'true';
     const isStream =
       req.nextUrl.searchParams.get('stream') === 'true' ||

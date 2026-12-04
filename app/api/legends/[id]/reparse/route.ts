@@ -160,6 +160,19 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ id
       );
     }
 
+    const { getAgyUsage } = await import('@/lib/antigravity-headless-client');
+    const agyUsage = await getAgyUsage(true);
+    if (agyUsage.available && agyUsage.isFullScanBlocked) {
+      return NextResponse.json(
+        {
+          error: agyUsage.fullScanBlockedMessage || 'Kuota Antigravity CLI <= 5%. Tunggu reset sebelum re-parse legend.',
+          quotaExceeded: true,
+          usage: agyUsage,
+        },
+        { status: 429 },
+      );
+    }
+
     const isStream =
       _req.nextUrl.searchParams.get('stream') === 'true' ||
       _req.headers.get('accept')?.includes('text/event-stream');

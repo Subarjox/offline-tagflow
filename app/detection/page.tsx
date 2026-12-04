@@ -4,7 +4,6 @@ import React, { useState, useEffect, useRef, useCallback, useMemo, Suspense } fr
 import { useSearchParams, useRouter } from 'next/navigation';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
-import { LoadingOverlay } from '@/components/LoadingOverlay';
 import {
   Lightning,
   CheckCircle,
@@ -139,6 +138,21 @@ function DetectionContent() {
     queue: Array<{ id: string; documentId: string; user: { name: string }; queuePosition: number }>;
   } | null>(null);
   const [cancellingJob, setCancellingJob] = useState(false);
+  const [agyQuota, setAgyQuota] = useState<{
+    available: boolean;
+    fiveHourPct: number | null;
+    weeklyPct: number | null;
+    minRemainingPct: number | null;
+    isExhausted: boolean;
+    isFullScanBlocked?: boolean;
+    isLow: boolean;
+    exhaustedMessage: string | null;
+    fullScanBlockedMessage?: string | null;
+    warningMessage: string | null;
+  } | null>(null);
+  const quotaWarnedRef = useRef(false);
+  const isRegionQuotaBlocked = Boolean(agyQuota?.available && agyQuota?.isExhausted);
+  const isFullScanQuotaBlocked = Boolean(agyQuota?.available && (agyQuota?.isFullScanBlocked || agyQuota?.isExhausted));
   const [detections, setDetections] = useState<Detection[]>([]);
   const [loadingDets, setLoadingDets] = useState(false);
 
@@ -174,11 +188,18 @@ function DetectionContent() {
   // Viewer Pan, Zoom & Rotation State
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const zoomRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
+  const [isFocusAnimating, setIsFocusAnimating] = useState(false);
+  const focusAnimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingFocusDetectionRef = useRef<Detection | null>(null);
   const [rotation, setRotation] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
   const [showAllBboxes, setShowAllBboxes] = useState(true);
   const [imgNatural, setImgNatural] = useState<{ w: number; h: number } | null>(null);
+  const [imgError, setImgError] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   // Drag Bbox State (Move / Resize)
   const [dragBbox, setDragBbox] = useState<{
@@ -286,16 +307,52 @@ function DetectionContent() {
     }
   }, [imgNatural, containerSize]);
 
+  const applyZoomPan = useCallback(
+    (nextZoom: number, nextPan: { x: number; y: number }, animate = false) => {
+      if (focusAnimTimerRef.current) {
+        clearTimeout(focusAnimTimerRef.current);
+        focusAnimTimerRef.current = null;
+      }
+      if (animate) {
+        setIsFocusAnimating(true);
+        focusAnimTimerRef.current = setTimeout(() => {
+          setIsFocusAnimating(false);
+          focusAnimTimerRef.current = null;
+        }, 240);
+      } else {
+        setIsFocusAnimating(false);
+      }
+      zoomRef.current = nextZoom;
+      panRef.current = nextPan;
+      setZoom(nextZoom);
+      setPan(nextPan);
+    },
+    [],
+  );
+
   // Reset zoom, pan & rotation when page or document changes
   useEffect(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    applyZoomPan(1, { x: 0, y: 0 }, false);
     setRotation(0);
     setImgNatural(null);
+    setImgError(false);
     setIsDrawingMode(false);
     setDrawingStart(null);
     setCurrentDrawRect(null);
+  }, [page, documentId, applyZoomPan]);
+
+  // Recover natural dimensions if the <img> was already cached or kept across HMR
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setImgNatural({ w: img.naturalWidth, h: img.naturalHeight });
+      setImgError(false);
+    }
   }, [page, documentId]);
+
+  useEffect(() => {
+    pendingFocusDetectionRef.current = null;
+  }, [documentId]);
 
   useEffect(() => {
     setDrawPurpose('manual');
@@ -319,35 +376,40 @@ function DetectionContent() {
     }
   }, [detections]);
 
-  // Smooth Zoom via Mouse Scroll Wheel with Cursor-Anchor Focal Point
+  // Smooth Zoom via Mouse Scroll Wheel with Cursor-Anchor Focal Point (drift-free refs)
   useEffect(() => {
     const container = viewerRef.current;
     if (!container) return;
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      // Zoom factor: 1.15 on wheel up (zoom in), 0.87 on wheel down (zoom out)
-      const zoomFactor = e.deltaY < 0 ? 1.15 : 0.87;
+      // Exact reciprocal zoom factor prevents progressive zoom/pan drift across scroll ticks
+      const zoomFactor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
       const rect = container.getBoundingClientRect();
       const mouseX = e.clientX - rect.left - rect.width / 2;
       const mouseY = e.clientY - rect.top - rect.height / 2;
 
-      setZoom((prevZoom) => {
-        const nextZoom = Math.min(8, Math.max(0.2, Number((prevZoom * zoomFactor).toFixed(3))));
-        const scaleRatio = nextZoom / prevZoom;
-        setPan((prevPan) => ({
-          x: Number((mouseX - (mouseX - prevPan.x) * scaleRatio).toFixed(1)),
-          y: Number((mouseY - (mouseY - prevPan.y) * scaleRatio).toFixed(1)),
-        }));
-        return nextZoom;
-      });
+      const prevZoom = zoomRef.current;
+      const prevPan = panRef.current;
+      const nextZoom = Math.min(8, Math.max(0.2, prevZoom * zoomFactor));
+      if (nextZoom === prevZoom) return;
+      const scaleRatio = nextZoom / prevZoom;
+
+      applyZoomPan(
+        nextZoom,
+        {
+          x: mouseX - (mouseX - prevPan.x) * scaleRatio,
+          y: mouseY - (mouseY - prevPan.y) * scaleRatio,
+        },
+        false,
+      );
     };
 
     container.addEventListener('wheel', onWheel, { passive: false });
     return () => {
       container.removeEventListener('wheel', onWheel);
     };
-  }, []);
+  }, [applyZoomPan]);
 
   // Reset list pagination when filter/search/tab/mode changes
   useEffect(() => { setListPage(1); }, [searchQuery, statusTab, showAllPages, documentId]);
@@ -480,7 +542,7 @@ function DetectionContent() {
               stageText: `Detection completed! ${jData.stats?.total ?? 0} physical assets detected.`,
               stats: jData.stats,
             });
-            await loadDetections();
+            await Promise.all([loadDetections(), fetchQuota(true)]);
             setTimeout(() => {
               setJobProgress((prev) => (prev?.status === 'COMPLETED' ? null : prev));
             }, 4500);
@@ -494,10 +556,12 @@ function DetectionContent() {
               stageText: 'Detection job failed',
               errorDetail: jData.error_detail || 'Unknown error during detection',
             });
+            fetchQuota(true);
           } else if (jData.status === 'CANCELLED') {
             if (pollTimerRef.current) clearInterval(pollTimerRef.current);
             setRunning(false);
             setJobProgress(null);
+            fetchQuota(true);
           }
         } catch (err) {
           console.error('[detection] poll job error:', err);
@@ -506,6 +570,36 @@ function DetectionContent() {
     },
     [loadDetections]
   );
+
+  const fetchQuota = useCallback(async (force = false) => {
+    try {
+      const res = await fetch(force ? '/api/quota?force=true' : '/api/quota');
+      if (!res.ok) return;
+      const body = await res.json();
+      const q = body?.data?.agyUsage;
+      if (q && typeof q === 'object') {
+        setAgyQuota(q);
+        if (!quotaWarnedRef.current) {
+          if (q.isExhausted && q.exhaustedMessage) {
+            quotaWarnedRef.current = true;
+            toast.error(q.exhaustedMessage, 7500);
+          } else if (q.isFullScanBlocked && q.fullScanBlockedMessage) {
+            quotaWarnedRef.current = true;
+            toast.info(q.fullScanBlockedMessage, 7000);
+          } else if (q.isLow && q.warningMessage) {
+            quotaWarnedRef.current = true;
+            toast.info(q.warningMessage, 6500);
+          }
+        }
+      }
+    } catch {
+      // ignore quota poll errors
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchQuota(false);
+  }, [fetchQuota]);
 
   const fetchGlobalQueue = useCallback(async () => {
     try {
@@ -567,8 +661,7 @@ function DetectionContent() {
       setSelectedIds(new Set());
       setSelectedId(null);
       setPage(1);
-      setPan({ x: 0, y: 0 });
-      setZoom(1);
+      applyZoomPan(1, { x: 0, y: 0 }, false);
       setRotation(0);
 
       // Load all detections for this document so prior jobs / Region Screenshot runs
@@ -612,6 +705,18 @@ function DetectionContent() {
       toast.error('Pilih minimal 1 Legend terlebih dahulu sebelum menjalankan deteksi.');
       return;
     }
+    const isCustomMode = Boolean(customRegions && customRegions.length > 0);
+    if (isCustomMode ? isRegionQuotaBlocked : isFullScanQuotaBlocked) {
+      toast.error(
+        (isCustomMode ? agyQuota?.exhaustedMessage : agyQuota?.fullScanBlockedMessage || agyQuota?.exhaustedMessage) ||
+          'Kuota Antigravity CLI tidak mencukupi. Tunggu hingga kuota reset.',
+      );
+      return;
+    }
+    if (isCustomMode && isFullScanQuotaBlocked && (customRegions?.length ?? 0) > 2) {
+      toast.error('Sisa kuota <= 5%: pilih maksimal 2 kotak Region Screenshot per scan.');
+      return;
+    }
     setRunning(true);
     try {
       const res = await fetch('/api/detection/jobs', {
@@ -625,7 +730,12 @@ function DetectionContent() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Job creation failed');
+      if (!res.ok) {
+        if (res.status === 429 || data?.quotaExceeded) {
+          fetchQuota(true);
+        }
+        throw new Error(data.error || 'Job creation failed');
+      }
 
       if (customRegions && customRegions.length > 0) {
         setIsDrawingMode(false);
@@ -961,24 +1071,77 @@ function DetectionContent() {
   const selectedItem = detections.find((d) => d.id === selectedId) ?? null;
 
   // Zoom & Rotation handlers
-  const handleZoomIn = () => setZoom((z) => Math.min(8, Number((z * 1.25).toFixed(2))));
-  const handleZoomOut = () => setZoom((z) => Math.max(0.2, Number((z * 0.8).toFixed(2))));
+  const handleZoomIn = () => {
+    const prevZoom = zoomRef.current;
+    const prevPan = panRef.current;
+    const nextZoom = Math.min(8, prevZoom * 1.25);
+    const ratio = nextZoom / prevZoom;
+    applyZoomPan(nextZoom, { x: prevPan.x * ratio, y: prevPan.y * ratio }, false);
+  };
+  const handleZoomOut = () => {
+    const prevZoom = zoomRef.current;
+    const prevPan = panRef.current;
+    const nextZoom = Math.max(0.2, prevZoom / 1.25);
+    const ratio = nextZoom / prevZoom;
+    applyZoomPan(nextZoom, { x: prevPan.x * ratio, y: prevPan.y * ratio }, false);
+  };
   const handleRotate = () => setRotation((r) => (r + 90) % 360);
   const handleResetZoom = () => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    applyZoomPan(1, { x: 0, y: 0 }, false);
     setRotation(0);
   };
+
+  // Adaptive center + zoom to a specific detection bbox on the PDF canvas
+  const focusOnDetection = useCallback(
+    (d: Detection) => {
+      setSelectedId(d.id);
+      if (isDxf || d.bbox_x == null || d.bbox_y == null) return;
+
+      const targetPage = d.pid_page ?? 1;
+      if (targetPage !== page) {
+        pendingFocusDetectionRef.current = d;
+        setPage(targetPage);
+        return;
+      }
+
+      if (!baseSize) {
+        pendingFocusDetectionRef.current = d;
+        return;
+      }
+
+      const bw = Math.max(10, d.bbox_w ?? 25);
+      const bh = Math.max(10, d.bbox_h ?? 25);
+      const boxWAt1 = (bw / 1000) * baseSize.w;
+      const boxHAt1 = (bh / 1000) * baseSize.h;
+      const desiredScreenPx = Math.min(containerSize.w, containerSize.h) * 0.22;
+      const targetZoom = Math.min(4.5, Math.max(1.6, desiredScreenPx / Math.max(8, boxWAt1, boxHAt1)));
+
+      const ux = ((d.bbox_x + bw / 2 - 500) / 1000) * baseSize.w * targetZoom;
+      const uy = ((d.bbox_y + bh / 2 - 500) / 1000) * baseSize.h * targetZoom;
+      const rad = (rotation * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const rx = ux * cos - uy * sin;
+      const ry = ux * sin + uy * cos;
+
+      applyZoomPan(targetZoom, { x: -rx, y: -ry }, true);
+    },
+    [isDxf, page, baseSize, containerSize, rotation, applyZoomPan],
+  );
+
+  // Execute deferred focus zoom after cross-page navigation completes image load
+  useEffect(() => {
+    const pending = pendingFocusDetectionRef.current;
+    if (!pending || isDxf || !baseSize) return;
+    if ((pending.pid_page ?? 1) !== page) return;
+    pendingFocusDetectionRef.current = null;
+    focusOnDetection(pending);
+  }, [baseSize, page, isDxf, focusOnDetection]);
 
   const imgSrc = documentId && !isDxf ? `/api/documents/${documentId}/pages/${page}/image` : null;
 
   return (
     <>
-      <LoadingOverlay
-        isVisible={running}
-        message="Starting Detection Job..."
-        subMessage="Submitting to AI detection queue. This may take a moment."
-      />
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: 'calc(100vh - var(--topbar-height) - 48px)', overflow: 'hidden' }}>
       {/* ── Top Header Bar ──────────────────────────────────────────────── */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexShrink: 0, padding: '4px 0' }} className="detection-controls">
@@ -1067,9 +1230,11 @@ function DetectionContent() {
 
           <button
             onClick={handleRunDetection}
-            disabled={running || !documentId || !hasSelectedLegend}
+            disabled={running || !documentId || !hasSelectedLegend || isFullScanQuotaBlocked}
             title={
-              !documentId
+              isFullScanQuotaBlocked
+                ? agyQuota?.fullScanBlockedMessage || agyQuota?.exhaustedMessage || 'Kuota Antigravity CLI <= 5% — tunggu hingga reset atau gunakan Region Screenshot'
+                : !documentId
                 ? 'Pilih dokumen terlebih dahulu'
                 : !hasSelectedLegend
                 ? 'Pilih minimal 1 Legend terlebih dahulu sebelum menjalankan deteksi'
@@ -1083,8 +1248,8 @@ function DetectionContent() {
               color: '#fff',
               fontSize: 12,
               fontWeight: 600,
-              cursor: running || !documentId || !hasSelectedLegend ? 'not-allowed' : 'pointer',
-              opacity: running || !documentId || !hasSelectedLegend ? 0.55 : 1,
+              cursor: running || !documentId || !hasSelectedLegend || isFullScanQuotaBlocked ? 'not-allowed' : 'pointer',
+              opacity: running || !documentId || !hasSelectedLegend || isFullScanQuotaBlocked ? 0.55 : 1,
               display: 'inline-flex',
               alignItems: 'center',
               gap: 6,
@@ -1137,8 +1302,44 @@ function DetectionContent() {
           )}
         </div>
 
-        {/* Right side header: Stats & Proceed to MDO Button */}
+        {/* Right side header: Quota, Stats & Proceed to MDO Button */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+          {agyQuota?.available && (
+            <button
+              type="button"
+              onClick={() => fetchQuota(true)}
+              title={
+                agyQuota.fullScanBlockedMessage ||
+                agyQuota.exhaustedMessage ||
+                agyQuota.warningMessage ||
+                'Klik untuk refresh sisa kuota Antigravity CLI'
+              }
+              style={{
+                padding: '3px 9px',
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+                border: agyQuota.isExhausted
+                  ? '1px solid rgba(239, 68, 68, 0.6)'
+                  : agyQuota.isFullScanBlocked || agyQuota.isLow
+                  ? '1px solid rgba(245, 158, 11, 0.6)'
+                  : '1px solid var(--border)',
+                background: agyQuota.isExhausted
+                  ? 'rgba(239, 68, 68, 0.14)'
+                  : agyQuota.isFullScanBlocked || agyQuota.isLow
+                  ? 'rgba(245, 158, 11, 0.14)'
+                  : 'var(--surface-muted)',
+                color: agyQuota.isExhausted
+                  ? '#ef4444'
+                  : agyQuota.isFullScanBlocked || agyQuota.isLow
+                  ? '#d97706'
+                  : 'var(--foreground-muted)',
+              }}
+            >
+              AGY: 5j {agyQuota.fiveHourPct ?? '-'}% · 7h {agyQuota.weeklyPct ?? '-'}%
+            </button>
+          )}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
             <span style={{ padding: '3px 8px', borderRadius: 999, background: 'var(--surface-muted)', color: 'var(--foreground-muted)' }}>
               Total: <strong>{counts.total}</strong>
@@ -1193,6 +1394,45 @@ function DetectionContent() {
           </Link>
         </div>
       </div>
+
+      {/* ── AGY Quota Warning / Exhausted Banner ── */}
+      {agyQuota?.available && (agyQuota.isExhausted || agyQuota.isFullScanBlocked || agyQuota.isLow) && (
+        <div
+          style={{
+            padding: '8px 14px',
+            borderRadius: 8,
+            background: agyQuota.isExhausted ? 'rgba(239, 68, 68, 0.14)' : 'rgba(245, 158, 11, 0.14)',
+            border: agyQuota.isExhausted ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(245, 158, 11, 0.45)',
+            color: agyQuota.isExhausted ? '#fca5a5' : '#fcd34d',
+            fontSize: 12,
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexShrink: 0,
+          }}
+        >
+          <span>{agyQuota.fullScanBlockedMessage || agyQuota.exhaustedMessage || agyQuota.warningMessage}</span>
+          <button
+            type="button"
+            onClick={() => fetchQuota(true)}
+            style={{
+              padding: '3px 9px',
+              borderRadius: 6,
+              background: 'transparent',
+              border: '1px solid currentColor',
+              color: 'inherit',
+              fontSize: 11,
+              fontWeight: 600,
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            Cek Ulang Kuota
+          </button>
+        </div>
+      )}
 
       {/* ── Global Queue Banner (When another user's job is active) ── */}
       {globalQueue?.isBusy &&
@@ -1673,7 +1913,7 @@ function DetectionContent() {
                       setDrawingStart(null);
                       setCurrentDrawRect(null);
                     }}
-                    disabled={!documentId || running || !hasSelectedLegend}
+                    disabled={!documentId || running || !hasSelectedLegend || isRegionQuotaBlocked}
                     style={{
                       padding: '3px 10px',
                       fontSize: 11,
@@ -1681,15 +1921,17 @@ function DetectionContent() {
                       border: `1px solid ${isDrawingMode && drawPurpose === 'screenshot' ? '#06b6d4' : 'var(--border)'}`,
                       background: isDrawingMode && drawPurpose === 'screenshot' ? 'rgba(6, 182, 212, 0.18)' : 'var(--surface)',
                       color: isDrawingMode && drawPurpose === 'screenshot' ? '#06b6d4' : 'var(--foreground)',
-                      cursor: !documentId || running || !hasSelectedLegend ? 'not-allowed' : 'pointer',
+                      cursor: !documentId || running || !hasSelectedLegend || isRegionQuotaBlocked ? 'not-allowed' : 'pointer',
                       fontWeight: 600,
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: 5,
-                      opacity: !documentId || running || !hasSelectedLegend ? 0.5 : 1,
+                      opacity: !documentId || running || !hasSelectedLegend || isRegionQuotaBlocked ? 0.5 : 1,
                     }}
                     title={
-                      !hasSelectedLegend
+                      isRegionQuotaBlocked
+                        ? agyQuota?.exhaustedMessage || 'Kuota Antigravity CLI <= 2% — tunggu hingga reset'
+                        : !hasSelectedLegend
                         ? 'Pilih minimal 1 Legend terlebih dahulu sebelum memakai Region Screenshot'
                         : 'Kotaki area spesifik pada P&ID agar hanya area tersebut yang dipindai oleh AGY'
                     }
@@ -1703,9 +1945,11 @@ function DetectionContent() {
                       <button
                         type="button"
                         onClick={handleRunScreenshotDetection}
-                        disabled={running || !hasSelectedLegend}
+                        disabled={running || !hasSelectedLegend || isRegionQuotaBlocked}
                         title={
-                          !hasSelectedLegend
+                          isRegionQuotaBlocked
+                            ? agyQuota?.exhaustedMessage || 'Kuota Antigravity CLI <= 2% — tunggu hingga reset'
+                            : !hasSelectedLegend
                             ? 'Pilih minimal 1 Legend terlebih dahulu sebelum memindai area'
                             : 'Jalankan deteksi AGY hanya pada kotak area yang dipilih'
                         }
@@ -1716,8 +1960,8 @@ function DetectionContent() {
                           border: '1px solid #0891b2',
                           background: '#0891b2',
                           color: '#fff',
-                          cursor: running || !hasSelectedLegend ? 'not-allowed' : 'pointer',
-                          opacity: running || !hasSelectedLegend ? 0.55 : 1,
+                          cursor: running || !hasSelectedLegend || isRegionQuotaBlocked ? 'not-allowed' : 'pointer',
+                          opacity: running || !hasSelectedLegend || isRegionQuotaBlocked ? 0.55 : 1,
                           fontWeight: 600,
                           display: 'inline-flex',
                           alignItems: 'center',
@@ -1809,7 +2053,7 @@ function DetectionContent() {
                 setCurrentDrawRect({ x: norm.x, y: norm.y, w: 0, h: 0 });
               } else if (e.button === 0 || e.button === 1) {
                 setDragging(true);
-                setDragStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
+                setDragStart({ x: e.clientX - panRef.current.x, y: e.clientY - panRef.current.y });
               }
             }}
             onMouseMove={(e) => {
@@ -1853,7 +2097,9 @@ function DetectionContent() {
                 const rh = Math.abs(curNorm.y - drawingStart.y);
                 setCurrentDrawRect({ x: rx, y: ry, w: rw, h: rh });
               } else if (dragging) {
-                setPan({ x: e.clientX - dragStart.x, y: e.clientY - dragStart.y });
+                const nextPan = { x: e.clientX - dragStart.x, y: e.clientY - dragStart.y };
+                panRef.current = nextPan;
+                setPan(nextPan);
               }
             }}
             onMouseUp={() => {
@@ -1938,7 +2184,7 @@ function DetectionContent() {
               flex: 1,
               minHeight: 0,
               overflow: 'hidden',
-              background: '#14161b',
+              background: '#888f95',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -2060,31 +2306,38 @@ function DetectionContent() {
                 ref={imageContainerRef}
                 style={{
                   position: 'relative',
-                  width: baseSize ? Math.round(baseSize.w * zoom) : 'auto',
-                  height: baseSize ? Math.round(baseSize.h * zoom) : 'auto',
+                  width: baseSize ? baseSize.w * zoom : 'auto',
+                  height: baseSize ? baseSize.h * zoom : 'auto',
                   maxWidth: baseSize ? undefined : '100%',
                   maxHeight: baseSize ? undefined : '100%',
                   flexShrink: 0,
                   transform: `translate(${pan.x}px, ${pan.y}px) rotate(${rotation}deg)`,
                   boxShadow: '0 8px 32px rgba(0,0,0,0.45)',
-                  transition: dragging || (isDrawingMode && drawingStart) ? 'none' : 'transform 40ms ease-out',
+                  transition: isFocusAnimating
+                    ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1), height 220ms cubic-bezier(0.22, 1, 0.36, 1)'
+                    : 'none',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
               >
                 <img
+                  ref={imgRef}
                   key={imgSrc}
                   src={imgSrc}
                   alt={`P&ID page ${page}`}
                   onLoad={(e) => {
                     const img = e.currentTarget;
+                    setImgError(false);
                     setImgNatural({ w: img.naturalWidth || 2000, h: img.naturalHeight || 1400 });
+                  }}
+                  onError={() => {
+                    setImgError(true);
                   }}
                   style={{
                     width: '100%',
                     height: '100%',
-                    display: 'block',
+                    display: imgError ? 'none' : 'block',
                     objectFit: 'contain',
                     userSelect: 'none',
                     pointerEvents: 'none',
@@ -2092,6 +2345,22 @@ function DetectionContent() {
                   }}
                   draggable={false}
                 />
+                {imgError && (
+                  <div
+                    style={{
+                      padding: '16px 20px',
+                      borderRadius: 10,
+                      background: 'rgba(15, 23, 42, 0.85)',
+                      color: '#fca5a5',
+                      fontSize: 13,
+                      fontWeight: 600,
+                      textAlign: 'center',
+                      border: '1px solid rgba(239, 68, 68, 0.5)',
+                    }}
+                  >
+                    Gagal memuat gambar P&ID ({imgSrc}). Jika baru restart dev server, hapus folder <code>.next\dev</code> lalu jalankan ulang <code>npm run dev</code>.
+                  </div>
+                )}
 
                 {/* SVG Bounding Boxes Overlay */}
                 {imgNatural && (
@@ -2634,7 +2903,7 @@ function DetectionContent() {
                     ref={(el) => {
                       cardRefs.current[d.id] = el;
                     }}
-                    onClick={() => setSelectedId(d.id)}
+                    onClick={() => focusOnDetection(d)}
                     style={{
                       ...cardStyle,
                       padding: '7px 9px',
