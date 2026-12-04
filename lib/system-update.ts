@@ -114,21 +114,17 @@ export async function getSystemVersionStatus(force = false): Promise<SystemVersi
       headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
     }
 
-    const [commitRes, pkgRes] = await Promise.allSettled([
-      fetch(`https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/commits/${GITHUB_BRANCH}`, {
+    const commitRes = await fetch(
+      `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/commits/${GITHUB_BRANCH}`,
+      {
         headers,
         signal: AbortSignal.timeout(5000),
         cache: 'no-store',
-      }),
-      fetch(`https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}/package.json`, {
-        headers: { 'User-Agent': 'Offline-Tagflow-Updater' },
-        signal: AbortSignal.timeout(5000),
-        cache: 'no-store',
-      }),
-    ]);
+      },
+    );
 
-    if (commitRes.status === 'fulfilled' && commitRes.value.ok) {
-      const cJson = (await commitRes.value.json()) as {
+    if (commitRes.ok) {
+      const cJson = (await commitRes.json()) as {
         sha?: string;
         commit?: { message?: string; author?: { date?: string } };
       };
@@ -137,8 +133,20 @@ export async function getSystemVersionStatus(force = false): Promise<SystemVersi
       if (cJson.commit?.author?.date) remoteCommitDate = cJson.commit.author.date;
     }
 
-    if (pkgRes.status === 'fulfilled' && pkgRes.value.ok) {
-      const pJson = (await pkgRes.value.json()) as { version?: string };
+    // Fetch package.json at the exact remote commit SHA when available to bypass
+    // raw.githubusercontent.com's branch CDN edge cache (~5 min staleness after push).
+    const pkgRef = remoteCommit || GITHUB_BRANCH;
+    const pkgRes = await fetch(
+      `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${pkgRef}/package.json`,
+      {
+        headers: { 'User-Agent': 'Offline-Tagflow-Updater' },
+        signal: AbortSignal.timeout(5000),
+        cache: 'no-store',
+      },
+    );
+
+    if (pkgRes.ok) {
+      const pJson = (await pkgRes.json()) as { version?: string };
       if (pJson.version) remoteVersion = pJson.version.trim();
     }
   } catch (err) {

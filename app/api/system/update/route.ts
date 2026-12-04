@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { spawn } from 'child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
 import { getCurrentUser, isSuperAdmin } from '@/lib/auth';
 import { getQueueStatus } from '@/lib/queue';
 import { clearVersionCache } from '@/lib/system-update';
+
+const execFileAsync = promisify(execFile);
 
 export async function POST(req: NextRequest) {
   try {
@@ -44,18 +47,27 @@ export async function POST(req: NextRequest) {
     const appMode = process.env.NODE_ENV === 'production' ? 'start' : 'dev';
     clearVersionCache();
 
-    // Launch completely detached updater terminal so it survives stopping Next.js
-    const child = spawn(
-      'cmd.exe',
-      ['/c', 'start', '"Offline-Tagflow Auto Updater"', 'cmd.exe', '/c', updaterBat, String(process.pid), appPort, appMode],
+    // Use PowerShell Start-Process via -EncodedCommand (without Node detached flag,
+    // which prevents Start-Process from launching cleanly in headless Windows sessions).
+    // Start-Process creates an independent console process outside Node's process tree
+    // and avoids the `cmd /c start` quoting bug ("The system cannot find the file Auto.").
+    const psSingle = (s: string) => `'${s.replace(/'/g, "''")}'`;
+    const psScript = [
+      `Start-Process -FilePath ${psSingle(updaterBat)}`,
+      `-WorkingDirectory ${psSingle(cwd)}`,
+      `-ArgumentList @(${psSingle(String(process.pid))}, ${psSingle(appPort)}, ${psSingle(appMode)})`,
+    ].join(' ');
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+
+    await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       {
         cwd,
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: false,
+        windowsHide: true,
+        timeout: 8000,
       },
     );
-    child.unref();
 
     return NextResponse.json(
       {
