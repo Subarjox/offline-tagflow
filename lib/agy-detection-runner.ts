@@ -19,7 +19,11 @@ import { renderPageToPng } from '@/lib/pdf-render';
 import { env } from '@/lib/env';
 import { getTuning } from '@/lib/tuning';
 import { getAiConfig } from '@/lib/ai-config';
-import { runAntigravityHeadless, resolveValidAgyModel } from '@/lib/antigravity-headless-client';
+import {
+  runAntigravityHeadless,
+  resolveValidAgyModel,
+  AgyCancelledError,
+} from '@/lib/antigravity-headless-client';
 import {
   buildRegions,
   gridForAspect,
@@ -93,6 +97,71 @@ interface NormalizedCandidate {
   globalBbox: BBox1000;
   confidence: number;
   regionIndex: number;
+}
+
+interface ExistingPageDetection {
+  id: string;
+  asset_tag: string | null;
+  asset_type: string | null;
+  confidence: number | null;
+  legend_symbol_id: string | null;
+  bbox_x: number | null;
+  bbox_y: number | null;
+  bbox_w: number | null;
+  bbox_h: number | null;
+  review_status: string | null;
+  detection_status: string | null;
+}
+
+function isConfirmedOrApproved(row: Pick<ExistingPageDetection, 'review_status' | 'detection_status'>): boolean {
+  const rev = (row.review_status || '').toUpperCase();
+  const det = (row.detection_status || '').toUpperCase();
+  return rev === 'APPROVED' || det === 'CONFIRMED' || det === 'MANUAL';
+}
+
+function buildExistingRegionPromptBlock(
+  existing: ExistingPageDetection[],
+  region: Region,
+  maxItems = 45,
+): string {
+  if (existing.length === 0 || region.w <= 0 || region.h <= 0) return '';
+  const rx0 = region.x * 1000;
+  const ry0 = region.y * 1000;
+  const rx1 = (region.x + region.w) * 1000;
+  const ry1 = (region.y + region.h) * 1000;
+
+  const inside = existing.filter((row) => {
+    if (row.bbox_x == null || row.bbox_y == null) return false;
+    const cx = row.bbox_x + (row.bbox_w ?? 20) / 2;
+    const cy = row.bbox_y + (row.bbox_h ?? 20) / 2;
+    return cx >= rx0 && cx <= rx1 && cy >= ry0 && cy <= ry1;
+  });
+
+  if (inside.length === 0) return '';
+
+  const sorted = [...inside].sort((a, b) => {
+    const aApp = isConfirmedOrApproved(a) ? 1 : 0;
+    const bApp = isConfirmedOrApproved(b) ? 1 : 0;
+    if (aApp !== bApp) return bApp - aApp;
+    const aTag = a.asset_tag ? 1 : 0;
+    const bTag = b.asset_tag ? 1 : 0;
+    return bTag - aTag;
+  });
+
+  const shown = sorted.slice(0, maxItems);
+  const lines = shown.map((row) => {
+    const lx = Math.max(0, Math.min(999, Math.round((((row.bbox_x ?? 0) / 1000 - region.x) / region.w) * 1000)));
+    const ly = Math.max(0, Math.min(999, Math.round((((row.bbox_y ?? 0) / 1000 - region.y) / region.h) * 1000)));
+    const lw = Math.max(1, Math.round((((row.bbox_w ?? 20) / 1000) / region.w) * 1000));
+    const lh = Math.max(1, Math.round((((row.bbox_h ?? 20) / 1000) / region.h) * 1000));
+    const status = isConfirmedOrApproved(row) ? 'APPROVED' : 'EXISTING';
+    const tag = row.asset_tag?.trim() || 'untagged';
+    const type = row.asset_type || 'Asset';
+    return `- [${status}] ${tag} | ${type} @ local(${lx},${ly},${lw}x${lh})`;
+  });
+
+  const extra = sorted.length > shown.length ? `\n... and ${sorted.length - shown.length} more already saved in this region.` : '';
+  return `\nALREADY DETECTED / APPROVED IN THIS REGION (DO NOT re-extract or duplicate these; only extract MISSING assets not already listed here):\n${lines.join('\n')}${extra}\n`;
 }
 
 function legendPriorityRank(s: LegendSymbolRecord): number {
@@ -235,6 +304,19 @@ async function buildJobVisualLegendSheet(
   return sheetDiskPath.replace(/\\/g, '/');
 }
 
+function readValidDiskDetections(jsonPath: string): RawDetectedItem[] | null {
+  if (!fs.existsSync(jsonPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
+    if (parsed && Array.isArray(parsed.detections)) {
+      return parsed.detections as RawDetectedItem[];
+    }
+  } catch {
+    // Ignore partial/invalid JSON on disk
+  }
+  return null;
+}
+
 export async function runAgyDetectionJob(
   jobId: string,
   opts?: {
@@ -246,16 +328,26 @@ export async function runAgyDetectionJob(
       page?: number;
       label?: string;
     }>;
+    signal?: AbortSignal;
   },
 ): Promise<void> {
+  const signal = opts?.signal;
   console.log(`[agy-runner] Starting job ${jobId}...`);
 
   try {
-    // 1. Mark status PROCESSING
-    await db.query(
-      "UPDATE detection_jobs SET status='PROCESSING', started_at=NOW(), progress_pct=5 WHERE id=$1",
+    if (signal?.aborted) {
+      throw new AgyCancelledError();
+    }
+
+    // 1. Mark status PROCESSING (unless already cancelled)
+    const startRes = await db.query(
+      "UPDATE detection_jobs SET status='PROCESSING', started_at=NOW(), progress_pct=5 WHERE id=$1 AND status <> 'CANCELLED' RETURNING id",
       [jobId],
     );
+    if (startRes.rows.length === 0) {
+      console.log(`[agy-runner] Job ${jobId} already cancelled before start.`);
+      return;
+    }
 
     // 2. Fetch job & document context (zero hardcoded facility/site names)
     const jobRes = await db.query<{
@@ -327,6 +419,7 @@ export async function runAgyDetectionJob(
 
     // 5. Loop per page
     for (let page = 1; page <= totalPages; page++) {
+      if (signal?.aborted) throw new AgyCancelledError();
       const renderScale = tuning.detection.renderScale;
       console.log(`[agy-runner] Rendering page ${page}/${totalPages} for document ${filename} at scale=${renderScale}...`);
 
@@ -351,6 +444,20 @@ export async function runAgyDetectionJob(
         [pageRowId, documentId, page, pageImageName, rendered.width, rendered.height],
       );
       const documentPageId = pageRow.rows[0]?.id || pageRowId;
+
+      // Pre-scan existing non-rejected (especially APPROVED/CONFIRMED/MANUAL) detections on this page
+      // so both the per-region AI prompt and post-scan dedupe skip already-verified assets.
+      const existingRes = await db.query<ExistingPageDetection>(
+        `SELECT id, asset_tag, asset_type, confidence, legend_symbol_id,
+                bbox_x, bbox_y, bbox_w, bbox_h, review_status, detection_status
+         FROM detections
+         WHERE document_id = $1
+           AND COALESCE(pid_page, 1) = $2
+           AND COALESCE(review_status, 'PENDING') <> 'REJECTED'
+           AND COALESCE(detection_status, 'DETECTED') <> 'REJECTED'`,
+        [documentId, page],
+      );
+      const existingPageDetections = existingRes.rows;
 
       const customPageBoxes = (opts?.customRegions ?? []).filter(
         (box) => (box.page ?? 1) === page,
@@ -392,9 +499,14 @@ export async function runAgyDetectionJob(
       const regionCandidates: NormalizedCandidate[][] = Array.from({ length: regions.length }, () => []);
       const regionQueue = new PQueue({ concurrency: regionConcurrency });
       let completedRegions = 0;
+      let nonEmptyRegions = 0;
+      let failedRegions = 0;
+      let lastRegionError = '';
 
       const regionTasks = regions.map((region, rIdx) =>
         regionQueue.add(async () => {
+          if (signal?.aborted) return;
+
           const cropped = await cropRegionToBuffer(rendered.png, region, {
             minWidth: tuning.regions.cropMinWidth,
             maxWidth: tuning.regions.cropMaxWidth,
@@ -404,6 +516,7 @@ export async function runAgyDetectionJob(
             console.warn(`[agy-runner] Page ${page} | Region ${rIdx + 1}/${regions.length} skipped (empty crop)`);
             return;
           }
+          nonEmptyRegions += 1;
 
           const regionImageName = `page-${page}-region-${rIdx}.png`;
           const regionImageDiskPath = path.resolve(jobDir, regionImageName);
@@ -417,6 +530,8 @@ export async function runAgyDetectionJob(
             `[agy-runner] Page ${page} | Region ${rIdx + 1}/${regions.length} (${region.label}, ${cropped.width}x${cropped.height}px) -> ${regionImageDiskPath}`,
           );
 
+          const existingRegionContext = buildExistingRegionPromptBlock(existingPageDetections, region);
+
           const prompt = `Use your read_file tool to inspect the P&ID crop image:
 "${regionImageDiskPath.replace(/\\/g, '/')}"${visualSheetHint}
 
@@ -425,7 +540,7 @@ Analyze region (${region.label}) of "${filename}" (Page ${page}). Extract EVERY 
 2. Tagged Valves & Instruments (control/safety valves, gauges/transmitters/switches/orifices).
 3. Untagged Manual Valves & Inline Fittings (asset_tag: null). Inspect valve center marks closely before labeling!
 4. Piping Lines (line number callouts) as asset_type: "Piping Line".
-${legendContext}
+${legendContext}${existingRegionContext}
 
 Fields per item (bbox in local 0-1000 space of THIS crop):
 - asset_tag: Exact tag text beside symbol, or null (never put empty string, NC/NO/LO/LC status, bare pipe size, or type name).
@@ -434,7 +549,7 @@ Fields per item (bbox in local 0-1000 space of THIS crop):
 - equipment_class: ${classGuidance}.
 - size, description, from_ref, to_ref, of_or_at_ref, bbox: {x,y,width,height}, confidence (0.70-0.99).
 
-Write the JSON via write_file directly to:
+Write compact single-line JSON (no indentation) via write_file directly to:
 "${normalizedJsonPath}"
 
 Schema:
@@ -442,43 +557,74 @@ Schema:
 
 Then reply "REGION_SAVED".`;
 
-          const agyRes = await runAntigravityHeadless({
-            prompt,
-            model: activeModel,
-            effort: activeEffort,
-            timeoutMs: 240_000,
-            logLabel: `detection-p${page}-r${rIdx}`,
-          });
+          let agyRes: Awaited<ReturnType<typeof runAntigravityHeadless>> | null = null;
+          let rawItems: RawDetectedItem[] = [];
+          let regionSucceeded = false;
+
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            if (signal?.aborted) return;
+            try {
+              agyRes = await runAntigravityHeadless({
+                prompt,
+                model: activeModel,
+                effort: activeEffort,
+                timeoutMs: 360_000,
+                logLabel: `detection-p${page}-r${rIdx}`,
+                signal,
+              });
+              const diskRecovered = readValidDiskDetections(regionJsonDiskPath);
+              if (diskRecovered) {
+                rawItems = diskRecovered;
+                console.log(`[agy-runner] Loaded ${rawItems.length} items from disk: ${regionJsonName}`);
+              }
+              regionSucceeded = true;
+              break;
+            } catch (regionErr) {
+              if (regionErr instanceof AgyCancelledError || signal?.aborted) {
+                throw regionErr;
+              }
+              const errMsg = regionErr instanceof Error ? regionErr.message : String(regionErr);
+              const diskRecovered = readValidDiskDetections(regionJsonDiskPath);
+              if (diskRecovered) {
+                rawItems = diskRecovered;
+                regionSucceeded = true;
+                console.warn(
+                  `[agy-runner] Region ${rIdx} failed/timed out (${errMsg}), but recovered ${rawItems.length} valid items from disk: ${regionJsonName}`,
+                );
+                break;
+              }
+              lastRegionError = errMsg;
+              if (attempt === 1 && !signal?.aborted) {
+                console.warn(`[agy-runner] Region ${rIdx} attempt 1 failed (${errMsg}), retrying once...`);
+                continue;
+              }
+              failedRegions += 1;
+              console.error(`[agy-runner] Region ${rIdx} skipped after 2 attempts: ${errMsg}`);
+            }
+          }
+
+          if (signal?.aborted) return;
 
           completedRegions += 1;
           const overallProgress = Math.round(
             10 + ((page - 1) / totalPages) * 75 + (completedRegions / regions.length) * (75 / totalPages),
           );
-          await db.query("UPDATE detection_jobs SET progress_pct=$1 WHERE id=$2", [overallProgress, jobId]);
+          await db.query("UPDATE detection_jobs SET progress_pct=$1 WHERE id=$2 AND status <> 'CANCELLED'", [overallProgress, jobId]);
 
-          console.log(`[agy-runner] Region ${rIdx} completed in ${agyRes.durationSeconds.toFixed(1)}s (Status: ${agyRes.status})`);
-
-          let rawItems: RawDetectedItem[] = [];
-          if (fs.existsSync(regionJsonDiskPath)) {
-            try {
-              const parsed = JSON.parse(fs.readFileSync(regionJsonDiskPath, 'utf-8'));
-              if (Array.isArray(parsed.detections)) {
-                rawItems = parsed.detections;
-                console.log(`[agy-runner] Loaded ${rawItems.length} items from disk: ${regionJsonName}`);
-              }
-            } catch (fileParseErr) {
-              console.warn(`[agy-runner] Failed to parse disk JSON ${regionJsonName}:`, fileParseErr);
-            }
+          if (agyRes) {
+            console.log(`[agy-runner] Region ${rIdx} completed in ${agyRes.durationSeconds.toFixed(1)}s (Status: ${agyRes.status})`);
           }
 
-          if (rawItems.length === 0 && agyRes.parsedJson && typeof agyRes.parsedJson === 'object') {
+          if (!regionSucceeded) return;
+
+          if (rawItems.length === 0 && agyRes?.parsedJson && typeof agyRes.parsedJson === 'object') {
             const obj = agyRes.parsedJson as { detections?: RawDetectedItem[] };
             if (Array.isArray(obj.detections)) {
               rawItems = obj.detections;
             }
           }
 
-          if (rawItems.length === 0) {
+          if (rawItems.length === 0 && agyRes) {
             const match = agyRes.rawResponse.match(/\{[\s\S]*"detections"[\s\S]*\}/);
             if (match) {
               try {
@@ -561,52 +707,45 @@ Then reply "REGION_SAVED".`;
       );
 
       await Promise.all(regionTasks);
+      if (signal?.aborted) {
+        throw new AgyCancelledError();
+      }
+      const statusCheck = await db.query<{ status: string }>('SELECT status FROM detection_jobs WHERE id=$1', [jobId]);
+      if (statusCheck.rows[0]?.status === 'CANCELLED') {
+        throw new AgyCancelledError();
+      }
+
       const pageCandidates: NormalizedCandidate[] = regionCandidates.flat();
+      if (nonEmptyRegions > 0 && failedRegions >= nonEmptyRegions && pageCandidates.length === 0) {
+        throw new Error(lastRegionError || `All ${nonEmptyRegions} regions failed or timed out on page ${page}`);
+      }
 
       console.log(`[agy-runner] Page ${page}: Total raw candidates across all regions: ${pageCandidates.length}`);
 
       // Spatial, cross-tile & canonical alphanumeric deduplication
-      // In Region-Screenshot mode, preserve existing DB rows by seeding them with APPROVED rank priority
-      // so new screenshot detections do not duplicate assets already present on the page.
+      // Always seed existing non-rejected DB rows (APPROVED/CONFIRMED/MANUAL from full or screenshot runs)
+      // so re-detecting a page or scanning a region never re-inserts already approved/existing assets.
       const existingDuplicateRows: DuplicateRow[] = [];
-      if (isCustomRegionMode) {
-        const existingRes = await db.query<{
-          id: string;
-          asset_tag: string | null;
-          asset_type: string | null;
-          confidence: number | null;
-          legend_symbol_id: string | null;
-          bbox_x: number | null;
-          bbox_y: number | null;
-          bbox_w: number | null;
-          bbox_h: number | null;
-        }>(
-          `SELECT id, asset_tag, asset_type, confidence, legend_symbol_id, bbox_x, bbox_y, bbox_w, bbox_h
-           FROM detections
-           WHERE document_id = $1
-             AND COALESCE(pid_page, 1) = $2
-             AND COALESCE(review_status, 'PENDING') <> 'REJECTED'`,
-          [documentId, page],
-        );
-        for (const row of existingRes.rows) {
-          if (row.bbox_x == null || row.bbox_y == null) continue;
-          existingDuplicateRows.push({
-            id: row.id,
-            assetTag: row.asset_tag,
-            assetType: row.asset_type || 'other',
-            confidence: row.confidence ?? 0.9,
-            reviewStatus: 'APPROVED',
-            page,
-            regionIndex: -1,
-            legendBound: Boolean(row.legend_symbol_id),
-            bbox: {
-              x: row.bbox_x,
-              y: row.bbox_y,
-              width: row.bbox_w ?? 25,
-              height: row.bbox_h ?? 25,
-            },
-          });
-        }
+      const existingRowIdSet = new Set<string>();
+      for (const row of existingPageDetections) {
+        if (row.bbox_x == null || row.bbox_y == null) continue;
+        existingRowIdSet.add(row.id);
+        existingDuplicateRows.push({
+          id: row.id,
+          assetTag: row.asset_tag,
+          assetType: row.asset_type || 'other',
+          confidence: row.confidence ?? 0.9,
+          reviewStatus: 'APPROVED',
+          page,
+          regionIndex: -1,
+          legendBound: Boolean(row.legend_symbol_id),
+          bbox: {
+            x: row.bbox_x,
+            y: row.bbox_y,
+            width: row.bbox_w ?? 25,
+            height: row.bbox_h ?? 25,
+          },
+        });
       }
 
       const duplicateInputRows: DuplicateRow[] = pageCandidates.map((c) => ({
@@ -632,8 +771,21 @@ Then reply "REGION_SAVED".`;
         untaggedIou: Math.max(tuning.regions.dedupeIou, 0.60),
       });
 
-      const uniqueCandidates = pageCandidates.filter((c) => !dupeResult.duplicateIds.has(c.tempId));
-      console.log(`[agy-runner] Page ${page}: After deduplication -> ${uniqueCandidates.length} unique assets (removed ${dupeResult.duplicateIds.size})`);
+      // If any existing DB row was merged into a new candidate's group, suppress that winner too
+      const protectedWinnerIds = new Set<string>();
+      for (const exId of existingRowIdSet) {
+        const w = dupeResult.duplicateOf.get(exId);
+        if (w) protectedWinnerIds.add(w);
+      }
+
+      const uniqueCandidates = pageCandidates.filter((c) => {
+        if (dupeResult.duplicateIds.has(c.tempId)) return false;
+        if (protectedWinnerIds.has(c.tempId)) return false;
+        const w = dupeResult.duplicateOf.get(c.tempId);
+        if (w && protectedWinnerIds.has(w)) return false;
+        return true;
+      });
+      console.log(`[agy-runner] Page ${page}: After deduplication against ${existingDuplicateRows.length} existing rows -> ${uniqueCandidates.length} unique new assets (skipped ${pageCandidates.length - uniqueCandidates.length})`);
 
       // Dual ingestion into detections + detection_mdo_records
       for (const item of uniqueCandidates) {
@@ -722,16 +874,30 @@ Then reply "REGION_SAVED".`;
       }
     }
 
+    if (signal?.aborted) throw new AgyCancelledError();
+    const finalStatusRes = await db.query<{ status: string }>('SELECT status FROM detection_jobs WHERE id=$1', [jobId]);
+    if (finalStatusRes.rows[0]?.status === 'CANCELLED') {
+      throw new AgyCancelledError();
+    }
+
     await db.query(
-      "UPDATE detection_jobs SET status='COMPLETED', completed_at=NOW(), progress_pct=100 WHERE id=$1",
+      "UPDATE detection_jobs SET status='COMPLETED', completed_at=NOW(), progress_pct=100 WHERE id=$1 AND status <> 'CANCELLED'",
       [jobId],
     );
     console.log(`[agy-runner] Job ${jobId} completed! Total assets ingested: ${totalDetectionsCount}`);
   } catch (err: unknown) {
+    if (err instanceof AgyCancelledError || signal?.aborted) {
+      console.log(`[agy-runner] Job ${jobId} cancelled cleanly.`);
+      await db.query(
+        "UPDATE detection_jobs SET status='CANCELLED', completed_at=COALESCE(completed_at, NOW()) WHERE id=$1",
+        [jobId],
+      );
+      return;
+    }
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.error(`[agy-runner] Job ${jobId} failed:`, errorMsg);
     await db.query(
-      "UPDATE detection_jobs SET status='FAILED', error_detail=$1, completed_at=NOW() WHERE id=$2",
+      "UPDATE detection_jobs SET status='FAILED', error_detail=$1, completed_at=NOW() WHERE id=$2 AND status <> 'CANCELLED'",
       [errorMsg.slice(0, 2000), jobId],
     );
   }

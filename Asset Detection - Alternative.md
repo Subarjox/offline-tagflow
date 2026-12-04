@@ -97,3 +97,40 @@ Agar *user* tidak pernah perlu melakukan *fine-tuning* sendiri meskipun simbol a
 | **Fase 2 (Validasi Stage 1)**     | Jalankan skrip Python terpisah: YOLO/RF-DETR *Class-Agnostic* + SAHI pada Sheet A.                                                                                                          | *Recall* deteksi kotak kandidat menembus **≥ 90%**.                                                                    |
 | **Fase 3 (Validasi Stage 2)**     | Uji manual 20 potongan sulit dari Stage 1 + Top-5 gambar *legend* + opsi `BUKAN_ASET` ke Gemini 4 Hydrogen.                                                                                 | Halusinasi turun dari 46 kasus menjadi **< 5%**; klasifikasi simbol kembar (*Gate* vs *Ball* vs *Globe Valve*) akurat. |
 | **Fase 4 (Integrasi & Flywheel)** | Integrasikan Stage 1 & DINOv2 ke `Offline-Tagflow` (`pgvector`). Manfaatkan koreksi manual *user* di halaman `/detection` untuk memperbarui model Stage 1 secara berkala di belakang layar. | *User* cukup *upload legend* → *upload* P&ID → hasil siap *review* tanpa *fine-tuning*.                                |
+
+---
+
+## 4. DETECTION FEATURE — *Smart Re-Detection* & Verifikasi Ulang (*In-Place*)
+
+### A. Latar Belakang & Prinsip Dasar
+Saat *user* melakukan deteksi bertahap (misalnya scan penuh, *review* & **Approve** satu per satu, lalu melakukan *re-detect* penuh atau **Region-Screenshot** pada area yang diragukan), sistem harus bersifat **saling melengkapi**, bukan menumpuk duplikat maupun mengabaikan perbedaan temuan.
+
+**Prinsip arsitektur utama:** Jangan membuat baris baru di `detections` pada koordinat yang sudah memiliki aset `APPROVED`. Gunakan update *in-place* pada kolom `validation_status` (`VALID` | `NEEDS_REVIEW` | `CONFLICT`) dan `evidence` yang sudah tersedia di skema PostgreSQL (`sql/migrate-validation-status.sql`).
+
+### B. Aturan Pembandingan (4 Skenario)
+Sebelum menyimpan kandidat hasil *scan* baru dari `lib/agy-detection-runner.ts`, sistem membandingkan tiap kandidat terhadap aset existing (`review_status <> 'REJECTED'`) di halaman yang sama:
+
+| Kondisi Lokasi di Database | Hasil *Scan* Ulang | Aksi Sistem |
+| --- | --- | --- |
+| **Ada aset `APPROVED`** di koordinat tersebut | **Jenis / label SAMA** (mis. `GLOBE VALVE` = `GLOBE VALVE`) | **Skip total** — tidak menulis baris baru dan tidak mengubah aset existing. |
+| **Ada aset `APPROVED`** di koordinat tersebut | **Jenis BERBEDA secara eksplisit** (mis. `GLOBE VALVE` vs `GATE VALVE`) | **Jangan insert baris baru.** Update aset existing *in-place*: ubah `validation_status = 'CONFLICT'` (atau `'NEEDS_REVIEW'`), simpan saran jenis baru & koordinat/confidence di `evidence` / metadata agar muncul tanda **"Perlu Verifikasi Ulang"**, tanpa mengubah `review_status = 'APPROVED'` atau `asset_type` secara paksa. |
+| **Ada aset `PENDING`** di koordinat tersebut | Sama atau tumpang tindih kuat | Pertahankan aset existing (tidak membuat baris kembar) atau perbarui skor jika relevan. |
+| **Belum ada aset** di koordinat tersebut | Aset baru valid | **Insert normal** sebagai baris baru dengan status `PENDING`. |
+
+### C. Penjaga Agar Tidak Memicu *False Conflict*
+1. **Aktif penuh pada Region-Screenshot, konservatif pada Full Re-detect:**
+   * Saat *user* menjalankan **Region-Screenshot**, *user* memang sengaja menyorot area tersebut untuk diperiksa ulang, sehingga pengecekan konflik **"Perlu Verifikasi Ulang"** terhadap aset `APPROVED` aktif penuh.
+   * Saat *user* menjalankan **Full Re-detect**, tujuannya biasanya mencari simbol lain yang terlewat di seluruh halaman—aset `APPROVED` dikunci agar tidak terus diprotes ulang oleh variasi minor VLM.
+2. **Deteksi Konflik Berbasis Subtipe Eksplisit (Bukan String `!==` Polos):**
+   * Perbedaan tingkat detail atau sinonim (mis. `"Control Valve"` vs `"CONTROL VALVE WITH HAND WHEEL"`, atau `"Instrument"` vs `"PRESSURE GAUGE"`) **tidak** boleh memicu konflik.
+   * Konflik hanya dipicu jika kedua tipe bertentangan secara eksplisit pada level subtipe/fungsi (mis. `GLOBE VALVE` vs `GATE VALVE` vs `BALL VALVE` vs `CHECK VALVE`, atau perbedaan `legend_symbol_id` untuk subtipe berbeda dengan tag/posisi identik).
+
+### D. Rencana Implementasi di UI (`/detection`) & Backend
+* **Backend (`lib/agy-detection-runner.ts`):**
+  * Memuat seluruh aset existing non-rejected per halaman sebelum AI berjalan (*pre-scan context*) dan menyuntikkannya ke prompt per region.
+  * Pada tahap *post-scan dedupe*, memisahkan kasus **match identik** (buang kandidat baru) vs **konflik subtipe eksplisit pada Region-Screenshot** (update `validation_status` + `evidence` pada row existing).
+* **Frontend (`app/detection/page.tsx` & `app/api/detections/[id]/route.ts`):**
+  * Menampilkan badge **"Perlu Verifikasi Ulang"** pada kartu aset yang `validation_status`-nya `'CONFLICT'` / `'NEEDS_REVIEW'`.
+  * Menyediakan 2 aksi cepat pada kartu konflik:
+    1. **Terapkan Saran** (ubah `asset_type`/`legend_symbol_id` ke hasil temuan baru + set `validation_status = 'VALID'`).
+    2. **Pertahankan & Tandai Valid** (set `validation_status = 'VALID'`, abaikan peringatan konflik).

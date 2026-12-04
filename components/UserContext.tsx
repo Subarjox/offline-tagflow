@@ -27,6 +27,9 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       if (res.ok) {
         const data = await res.json();
         setUser(data.user);
+        if (!data.user && pathname !== '/login' && typeof window !== 'undefined') {
+          window.location.href = '/login';
+        }
       } else {
         setUser(null);
       }

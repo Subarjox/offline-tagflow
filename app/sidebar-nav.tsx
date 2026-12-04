@@ -35,7 +35,7 @@ const MENU_ITEMS = [
 export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
   const pathname = usePathname();
   const router = useRouter();
-  const { user, refreshUser } = useUser();
+  const { user, loading, refreshUser } = useUser();
   const [engineInfo, setEngineInfo] = React.useState<{ provider: string; model: string }>({
     provider: 'AI Engine',
     model: '',
@@ -392,6 +392,10 @@ export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
               <LogOut size={16} />
             </button>
           </>
+        ) : loading ? (
+          <div style={{ width: '100%', textAlign: 'center', fontSize: 12, color: 'rgba(255, 255, 255, 0.7)', padding: '6px 0' }}>
+            Memeriksa sesi…
+          </div>
         ) : (
           <Link
             href="/login"

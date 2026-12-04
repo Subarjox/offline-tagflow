@@ -1,7 +1,46 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-export function middleware(request: NextRequest) {
+const AUTH_SECRET =
+  process.env.AUTH_SECRET ||
+  process.env.JWT_SECRET ||
+  'asset-detection-super-secret-key-change-in-prod-2026';
+
+async function verifySessionTokenEdge(token: string): Promise<boolean> {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 2) return false;
+    const [payload, sig] = parts;
+    if (!payload || !sig) return false;
+
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(AUTH_SECRET),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const mac = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
+    const expectedSig = btoa(String.fromCharCode(...new Uint8Array(mac)))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+
+    if (sig !== expectedSig) return false;
+
+    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const jsonStr = new TextDecoder().decode(
+      Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)),
+    );
+    const data = JSON.parse(jsonStr);
+    return Boolean(data.userId && data.exp && data.exp > Math.floor(Date.now() / 1000));
+  } catch {
+    return false;
+  }
+}
+
+export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   // 1. Static resources and files to always allow
@@ -18,23 +57,9 @@ export function middleware(request: NextRequest) {
     return NextResponse.next();
   }
 
-  // 3. Verify session token from cookie
+  // 3. Verify signed session token + expiration from cookie
   const token = request.cookies.get('asset_session')?.value;
-  let hasValidSession = false;
-
-  if (token) {
-    try {
-      const parts = token.split('.');
-      if (parts.length === 2) {
-        const base64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
-        const jsonStr = Buffer.from(base64, 'base64').toString('utf-8');
-        const data = JSON.parse(jsonStr);
-        if (data.userId && data.exp && data.exp > Math.floor(Date.now() / 1000)) {
-          hasValidSession = true;
-        }
-      }
-    } catch {}
-  }
+  const hasValidSession = token ? await verifySessionTokenEdge(token) : false;
 
   // If someone attempts to access /register directly, redirect to login
   if (pathname === '/register') {
@@ -48,17 +73,23 @@ export function middleware(request: NextRequest) {
     return NextResponse.redirect(new URL('/', request.url));
   }
 
-  // 5. If unauthenticated user tries to access any page, redirect to /login
+  // 5. If unauthenticated user tries to access any page, purge stale cookie and redirect to /login
   if (!hasValidSession && !isAuthPage) {
-    // For protected API endpoints, return 401 Unauthorized
     if (pathname.startsWith('/api/')) {
-      return NextResponse.json({ error: 'Unauthorized. Please login.' }, { status: 401 });
+      const res = NextResponse.json({ error: 'Unauthorized. Please login.' }, { status: 401 });
+      if (token) res.cookies.delete('asset_session');
+      return res;
     }
-    // For web pages, redirect to login page
-    return NextResponse.redirect(new URL('/login', request.url));
+    const res = NextResponse.redirect(new URL('/login', request.url));
+    if (token) res.cookies.delete('asset_session');
+    return res;
   }
 
-  return NextResponse.next();
+  const res = NextResponse.next();
+  if (!hasValidSession && token) {
+    res.cookies.delete('asset_session');
+  }
+  return res;
 }
 
 export const config = {

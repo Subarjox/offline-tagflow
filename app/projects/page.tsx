@@ -384,8 +384,8 @@ export default function ProjectsPage() {
         </button>
       </div>
 
-      {/* Create form (only if user logged in or in My Workspace) */}
-      {currentUser && (
+      {/* Create form (or prompt to re-authenticate if session missing) */}
+      {currentUser ? (
         <Card>
           <CardHeader
             title="Create New Project"
@@ -430,6 +430,7 @@ export default function ProjectsPage() {
               </select>
               <Button
                 type="submit"
+                variant="primary"
                 disabled={creating || !newName.trim()}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
               >
@@ -439,6 +440,24 @@ export default function ProjectsPage() {
             </div>
           </form>
           {error && <p style={{ marginTop: '10px', fontSize: '13px', color: 'var(--danger)', margin: '8px 0 0' }}>{error}</p>}
+        </Card>
+      ) : (
+        <Card>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--foreground)' }}>
+                Sesi login tidak aktif
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--foreground-muted)' }}>
+                Silakan login ulang untuk membuat project baru atau mengakses project private Anda.
+              </div>
+            </div>
+            <Link href="/login">
+              <Button type="button" variant="primary">
+                Login Sekarang
+              </Button>
+            </Link>
+          </div>
         </Card>
       )}
 

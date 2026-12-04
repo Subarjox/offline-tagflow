@@ -8,6 +8,13 @@ import { spawn, execSync } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 
+export class AgyCancelledError extends Error {
+  constructor(message = 'Antigravity Headless cancelled by user') {
+    super(message);
+    this.name = 'AgyCancelledError';
+  }
+}
+
 export interface AntigravityPromptOptions {
   prompt: string;
   effort?: 'low' | 'medium' | 'high' | 'xhigh';
@@ -15,6 +22,19 @@ export interface AntigravityPromptOptions {
   timeoutMs?: number;
   cwd?: string;
   logLabel?: string;
+  signal?: AbortSignal;
+}
+
+function killChildProcessTree(pid: number | undefined): void {
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32') {
+      execSync(`taskkill /PID ${pid} /T /F`, { stdio: 'ignore', windowsHide: true });
+      return;
+    }
+  } catch {
+    // Fallback to Node child.kill if taskkill already exited
+  }
 }
 
 export interface AntigravityResponse {
@@ -186,7 +206,12 @@ export async function runAntigravityHeadless(
     timeoutMs = 180_000,
     cwd = process.cwd(),
     logLabel = 'detection',
+    signal,
   } = opts;
+
+  if (signal?.aborted) {
+    return Promise.reject(new AgyCancelledError());
+  }
 
   const logsDir = path.resolve(cwd, 'storage', 'logs');
   if (!fs.existsSync(logsDir)) {
@@ -240,6 +265,29 @@ export async function runAntigravityHeadless(
 
     let stdout = '';
     let stderr = '';
+    let settled = false;
+
+    const cleanupSignal = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const failOnce = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupSignal();
+      reject(err);
+    };
+
+    const resolveOnce = (val: AntigravityResponse) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupSignal();
+      resolve(val);
+    };
 
     // Pipe the prompt cleanly via standard input
     child.stdin.write(prompt);
@@ -261,16 +309,31 @@ export async function runAntigravityHeadless(
       process.stdout.write(`\x1b[36m[agy-live]\x1b[0m ${str}`);
     });
 
+    const onAbort = () => {
+      const cancelMsg = 'Antigravity Headless cancelled by user';
+      fs.appendFileSync(logFilePath, `\n[CANCELLED] ${cancelMsg}\n`);
+      fs.appendFileSync(latestLogPath, `\n[CANCELLED] ${cancelMsg}\n`);
+      killChildProcessTree(child.pid);
+      try { child.kill('SIGTERM'); } catch {}
+      failOnce(new AgyCancelledError(cancelMsg));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     const timer = setTimeout(() => {
-      child.kill('SIGTERM');
       const timeoutErr = `Antigravity Headless timed out after ${timeoutMs}ms`;
       fs.appendFileSync(logFilePath, `\n[ERROR] ${timeoutErr}\n`);
       fs.appendFileSync(latestLogPath, `\n[ERROR] ${timeoutErr}\n`);
-      reject(new Error(timeoutErr));
+      killChildProcessTree(child.pid);
+      try { child.kill('SIGTERM'); } catch {}
+      failOnce(new Error(timeoutErr));
     }, timeoutMs);
 
     child.on('close', (code) => {
+      if (settled) return;
       clearTimeout(timer);
+      cleanupSignal();
 
       const closeMsg = `\n[PROCESS CLOSED] Exit code: ${code}\n`;
       fs.appendFileSync(logFilePath, closeMsg);
@@ -279,7 +342,7 @@ export async function runAntigravityHeadless(
       if (code !== 0 && !stdout.trim()) {
         const errMsg = `Antigravity CLI exited with code ${code}. Stderr: ${stderr.slice(0, 500)}`;
         console.error(`[agy] ${errMsg}`);
-        return reject(new Error(errMsg));
+        return failOnce(new Error(errMsg));
       }
 
       try {
@@ -291,7 +354,7 @@ export async function runAntigravityHeadless(
             rawJson.error || stderr.trim() || `Antigravity CLI returned status=${rawJson.status} (exit=${code})`,
           );
           console.error(`[agy] Failed: ${cliErr}`);
-          return reject(new Error(cliErr));
+          return failOnce(new Error(cliErr));
         }
 
         let parsedJson: unknown = null;
@@ -305,7 +368,7 @@ export async function runAntigravityHeadless(
 
         console.log(`[agy] Completed successfully in ${rawJson.duration_seconds || 0}s`);
 
-        resolve({
+        resolveOnce({
           conversationId: rawJson.conversation_id || '',
           status: rawJson.status === 'SUCCESS' ? 'SUCCESS' : 'ERROR',
           rawResponse: responseText,
@@ -323,17 +386,16 @@ export async function runAntigravityHeadless(
       } catch (err) {
         const parseErr = `Failed to parse Antigravity CLI output: ${err instanceof Error ? err.message : String(err)}. Raw: ${stdout.slice(0, 500)}`;
         console.error(`[agy] ${parseErr}`);
-        reject(new Error(parseErr));
+        failOnce(new Error(parseErr));
       }
     });
 
     child.on('error', (err) => {
-      clearTimeout(timer);
       const spawnErr = `Failed to start Antigravity process: ${err.message}`;
       console.error(`[agy] ${spawnErr}`);
       fs.appendFileSync(logFilePath, `\n[SPAWN ERROR] ${spawnErr}\n`);
       fs.appendFileSync(latestLogPath, `\n[SPAWN ERROR] ${spawnErr}\n`);
-      reject(new Error(spawnErr));
+      failOnce(new Error(spawnErr));
     });
   });
 }

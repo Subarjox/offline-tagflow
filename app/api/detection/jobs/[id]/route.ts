@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import db from '@/lib/db';
+import { cancelQueuedOrRunningJob } from '@/lib/queue';
 
 export async function GET(
   request: NextRequest,
@@ -64,7 +65,8 @@ export async function DELETE(
 ) {
   const { id } = await params;
   try {
-    await db.query("UPDATE detection_jobs SET status = 'CANCELLED' WHERE id = $1", [id]);
+    await db.query("UPDATE detection_jobs SET status = 'CANCELLED', completed_at = NOW() WHERE id = $1", [id]);
+    cancelQueuedOrRunningJob(id);
     return NextResponse.json({ status: 'CANCELLED' });
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);

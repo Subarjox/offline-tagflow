@@ -86,7 +86,7 @@ interface Detection {
 
 interface JobProgress {
   jobId: string;
-  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  status: 'PENDING' | 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
   progressPct: number;
   stageText: string;
   stats?: {
@@ -447,7 +447,7 @@ function DetectionContent() {
 
           const pct = Math.max(5, Math.min(100, jData.progress_pct ?? 0));
           let stageText = 'Analyzing P&ID Drawing...';
-          if (jData.status === 'PENDING') {
+          if (jData.status === 'PENDING' || jData.status === 'QUEUED') {
             stageText = 'Queueing job in detection worker...';
           } else if (pct < 20) {
             stageText = 'Loading drawing & extracting layers / pages...';
@@ -536,8 +536,11 @@ function DetectionContent() {
 
   const handleCancelQueue = async (jobIdToCancel?: string) => {
     const targetJobId = jobIdToCancel || jobProgress?.jobId || activeJobId;
-    if (!targetJobId) return;
-    if (!confirm('Apakah Anda yakin ingin membatalkan antrean deteksi ini?')) return;
+    if (!targetJobId || targetJobId === 'error') return;
+    const isProcessing = jobProgress?.status === 'PROCESSING';
+    if (!confirm(isProcessing
+      ? 'Hentikan proses deteksi yang sedang berjalan sekarang?'
+      : 'Apakah Anda yakin ingin membatalkan antrean deteksi ini?')) return;
 
     setCancellingJob(true);
     try {
@@ -546,13 +549,14 @@ function DetectionContent() {
         if (pollTimerRef.current) clearInterval(pollTimerRef.current);
         setRunning(false);
         setJobProgress(null);
-        await fetchGlobalQueue();
+        toast.info(isProcessing ? 'Proses deteksi dihentikan.' : 'Antrean deteksi dibatalkan.');
+        await Promise.all([fetchGlobalQueue(), loadDetections()]);
       } else {
         const body = await res.json().catch(() => ({}));
-        alert(body.error || 'Gagal membatalkan antrean deteksi');
+        toast.error(body.error || 'Gagal membatalkan deteksi');
       }
     } catch {
-      alert('Terjadi kesalahan saat membatalkan antrean');
+      toast.error('Terjadi kesalahan saat membatalkan deteksi');
     } finally {
       setCancellingJob(false);
     }
@@ -578,7 +582,7 @@ function DetectionContent() {
           const latestJob = Array.isArray(body?.data) ? body.data[0] : null;
           if (latestJob) {
             setActiveJobId(latestJob.id);
-            if (latestJob.status === 'PROCESSING' || latestJob.status === 'PENDING') {
+            if (latestJob.status === 'PROCESSING' || latestJob.status === 'PENDING' || latestJob.status === 'QUEUED') {
               monitorJob(latestJob.id);
             }
           } else {
@@ -1087,7 +1091,7 @@ function DetectionContent() {
             }}
           >
             {running ? (
-              jobProgress?.status === 'PENDING' ? (
+              jobProgress?.status === 'PENDING' || jobProgress?.status === 'QUEUED' ? (
                 <>
                   <ArrowClockwise size={14} weight="bold" className="animate-spin" />
                   Antrean #{myQueueItem?.queuePosition ?? 1}
@@ -1105,6 +1109,32 @@ function DetectionContent() {
               </>
             )}
           </button>
+
+          {running && jobProgress?.jobId && jobProgress.jobId !== 'error' && (
+            <button
+              type="button"
+              onClick={() => handleCancelQueue(jobProgress.jobId)}
+              disabled={cancellingJob}
+              title="Hentikan proses deteksi yang sedang berjalan"
+              style={{
+                padding: '6px 12px',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid #dc2626',
+                background: 'rgba(220, 38, 38, 0.12)',
+                color: '#ef4444',
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: cancellingJob ? 'not-allowed' : 'pointer',
+                opacity: cancellingJob ? 0.6 : 1,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+              }}
+            >
+              <X size={13} weight="bold" />
+              {cancellingJob ? 'Membatalkan…' : 'Cancel'}
+            </button>
+          )}
         </div>
 
         {/* Right side header: Stats & Proceed to MDO Button */}
@@ -1306,7 +1336,7 @@ function DetectionContent() {
 
             {/* Right side stats & Cancel button */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-              {jobProgress.status === 'PENDING' && (
+              {(jobProgress.status === 'PENDING' || jobProgress.status === 'QUEUED' || jobProgress.status === 'PROCESSING') && (
                 <button
                   type="button"
                   onClick={() => handleCancelQueue(jobProgress.jobId)}
@@ -1324,10 +1354,18 @@ function DetectionContent() {
                     alignItems: 'center',
                     gap: 4,
                   }}
-                  title="Batalkan dari antrean deteksi"
+                  title={
+                    jobProgress.status === 'PROCESSING'
+                      ? 'Hentikan proses deteksi AGY yang sedang berjalan'
+                      : 'Batalkan dari antrean deteksi'
+                  }
                 >
                   <X size={12} weight="bold" />
-                  {cancellingJob ? 'Membatalkan...' : 'Batalkan Antrean'}
+                  {cancellingJob
+                    ? 'Membatalkan...'
+                    : jobProgress.status === 'PROCESSING'
+                    ? 'Batalkan Deteksi'
+                    : 'Batalkan Antrean'}
                 </button>
               )}
               {jobProgress.stats && (

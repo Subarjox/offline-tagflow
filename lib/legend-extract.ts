@@ -154,6 +154,60 @@ function parseRawBboxTo1000(rawBbox: unknown): BBox1000 {
   };
 }
 
+function readValidDiskJsonArray(filePath: string, key: string): unknown[] | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Record<string, unknown>;
+    if (parsed && Array.isArray(parsed[key])) {
+      return parsed[key] as unknown[];
+    }
+  } catch {
+    // Ignore partial/invalid JSON on disk
+  }
+  return null;
+}
+
+async function runLegendAgyWithDiskRecovery(opts: {
+  prompt: string;
+  model?: string;
+  timeoutMs: number;
+  logLabel: string;
+  diskJsonPath: string;
+  arrayKey: string;
+  contextLabel: string;
+}): Promise<{ items: unknown[]; agyRes: Awaited<ReturnType<typeof runAntigravityHeadless>> | null }> {
+  let items: unknown[] = [];
+  let agyRes: Awaited<ReturnType<typeof runAntigravityHeadless>> | null = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      agyRes = await runAntigravityHeadless({
+        prompt: opts.prompt,
+        model: opts.model,
+        effort: 'low',
+        timeoutMs: opts.timeoutMs,
+        logLabel: opts.logLabel,
+      });
+      const diskArr = readValidDiskJsonArray(opts.diskJsonPath, opts.arrayKey);
+      if (diskArr) items = diskArr;
+      break;
+    } catch (err) {
+      const diskArr = readValidDiskJsonArray(opts.diskJsonPath, opts.arrayKey);
+      if (diskArr) {
+        items = diskArr;
+        console.warn(`[legend-extract] ${opts.contextLabel} timed out/failed, recovered ${items.length} items from disk`);
+        break;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt === 1) {
+        console.warn(`[legend-extract] ${opts.contextLabel} attempt 1 failed (${msg}), retrying once...`);
+        continue;
+      }
+      console.error(`[legend-extract] ${opts.contextLabel} skipped after 2 attempts: ${msg}`);
+    }
+  }
+  return { items, agyRes };
+}
+
 export async function extractLegendSymbolsFromPng(
   pngBase64: string,
   page: number,
@@ -223,7 +277,7 @@ For each symbol, provide:
 6. bbox: Normalized coordinates { "x": number, "y": number, "width": number, "height": number } in 0-1000 space OF THIS CROPPED IMAGE tightly surrounding ONLY the graphic symbol itself (not the long text label beside it).
 
 SAVE YOUR RESULT DIRECTLY TO DISK:
-Use your write_file tool to write the complete JSON object to:
+Use your write_file tool to write compact JSON (minimal whitespace) to:
 "${normJsonPath}"
 
 JSON schema:
@@ -248,22 +302,18 @@ JSON schema:
 
 After calling write_file, reply "REGION_SAVED".`;
 
-      const res = await runAntigravityHeadless({
+      const { items: recoveredList, agyRes: res } = await runLegendAgyWithDiskRecovery({
         prompt,
         model: activeModel,
-        effort: 'low',
-        timeoutMs: 150_000,
+        timeoutMs: 240_000,
         logLabel: `legend-p${page}-r${rIdx}`,
+        diskJsonPath: regionJsonPath,
+        arrayKey: 'symbols',
+        contextLabel: `Page ${page} region ${rIdx + 1}`,
       });
 
-      let rawList: unknown[] = [];
-      if (fs.existsSync(regionJsonPath)) {
-        try {
-          const diskParsed = JSON.parse(fs.readFileSync(regionJsonPath, 'utf-8'));
-          if (Array.isArray(diskParsed?.symbols)) rawList = diskParsed.symbols;
-        } catch {}
-      }
-      if (rawList.length === 0) {
+      let rawList = recoveredList;
+      if (rawList.length === 0 && res) {
         const parsed = (res.parsedJson as { symbols?: unknown[] }) || parseJsonResponse(res.rawResponse);
         if (Array.isArray(parsed?.symbols)) rawList = parsed.symbols;
       }
@@ -497,22 +547,18 @@ Schema:
 
 After calling write_file, reply "SHEET_DONE".`;
 
-      const agyRes = await runAntigravityHeadless({
+      const { items: recoveredItems, agyRes } = await runLegendAgyWithDiskRecovery({
         prompt,
         model: activeModel,
-        effort: 'low',
-        timeoutMs: 150_000,
+        timeoutMs: 240_000,
         logLabel: `legend-describe-b${bIdx}`,
+        diskJsonPath: outJsonPath,
+        arrayKey: 'items',
+        contextLabel: `Describe batch ${bIdx + 1}`,
       });
 
-      let rawItems: unknown[] = [];
-      if (fs.existsSync(outJsonPath)) {
-        try {
-          const parsedDisk = JSON.parse(fs.readFileSync(outJsonPath, 'utf-8'));
-          if (Array.isArray(parsedDisk?.items)) rawItems = parsedDisk.items;
-        } catch {}
-      }
-      if (rawItems.length === 0) {
+      let rawItems = recoveredItems;
+      if (rawItems.length === 0 && agyRes) {
         const parsedOut =
           (agyRes.parsedJson as { items?: unknown[] }) || parseJsonResponse(agyRes.rawResponse);
         if (Array.isArray(parsedOut?.items)) rawItems = parsedOut.items;
