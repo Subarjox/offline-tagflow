@@ -1138,7 +1138,7 @@ function DetectionContent() {
     focusOnDetection(pending);
   }, [baseSize, page, isDxf, focusOnDetection]);
 
-  const imgSrc = documentId && !isDxf ? `/api/documents/${documentId}/pages/${page}/image` : null;
+  const imgSrc = documentId && !isDxf ? `/api/documents/${documentId}/pages/${page}/image?v=2` : null;
 
   return (
     <>
@@ -2341,7 +2341,7 @@ function DetectionContent() {
                     objectFit: 'contain',
                     userSelect: 'none',
                     pointerEvents: 'none',
-                    imageRendering: '-webkit-optimize-contrast',
+                    imageRendering: zoom >= 2.5 ? '-webkit-optimize-contrast' : 'auto',
                   }}
                   draggable={false}
                 />

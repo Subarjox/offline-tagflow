@@ -64,10 +64,7 @@ git push -u origin main
 ### Prasyarat Awal
 1. **Windows 10/11** dengan **Virtualization (VT-x / AMD-V)** aktif di BIOS.
 2. **Hak akses Administrator** untuk instalasi WSL2 & Docker Desktop.
-3. **Koneksi internet** saat setup awal dan pemakaian **Antigravity CLI (`agy`)** (OAuth Google + inference vision):
-   ```cmd
-   curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd
-   ```
+3. **Koneksi internet** saat setup awal dan pemakaian **Antigravity CLI (`agy`)** (OAuth Google + inference vision).
 
 ---
 
@@ -113,7 +110,10 @@ Buka PowerShell di folder kerja yang diinginkan (mis. `C:\Projects`), lalu clone
 git clone https://github.com/Subarjox/offline-tagflow.git Offline-Tagflow
 cd Offline-Tagflow
 ```
-
+git add start.bat
+    git commit -m "chore: extend DB readiness timeout to 60s in start.bat"
+    git push origin main
+    git push upstream main:refs/heads/offline-tagflow
 ---
 
 ### Langkah 5 — Jalankan Aplikasi (Klik Ganda `start.bat`)
@@ -132,8 +132,8 @@ cd Offline-Tagflow
 ### Langkah 6 — Login Pertama Kali
 Saat browser membuka `http://localhost:3000/login`, masuk menggunakan akun awal:
 
-- **Email**: `superadmin@tagflow.local`
-- **Password**: `Tagflow@2026!`
+- **Email**: `admin@tagflow.ai`
+- **Password**: `SuperAdmin123!`
 
 ---
 

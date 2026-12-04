@@ -134,3 +134,68 @@ Sebelum menyimpan kandidat hasil *scan* baru dari `lib/agy-detection-runner.ts`,
   * Menyediakan 2 aksi cepat pada kartu konflik:
     1. **Terapkan Saran** (ubah `asset_type`/`legend_symbol_id` ke hasil temuan baru + set `validation_status = 'VALID'`).
     2. **Pertahankan & Tandai Valid** (set `validation_status = 'VALID'`, abaikan peringatan konflik).
+
+> Jangan dulu di push wak masih ada yang mau disesuaikan. Saya sudah menghapus next dev tadi dan menjalan npm run dev lagi dan sudah berjalan normal. Nah pertanyaan saya penyakit next js corrupt ini apakah akan kambuih
+  jika saya langsung pull semisal saya push update sekarang ?
+
+● Explored 1 file (start.bat) (ctrl+o to expand)
+
+▸ Thought for 6s, 860 tokens
+
+  Penyakit .next\dev korup itu masih bisa kambuh di PC rekanmu, terutama kalau kamu melakukan git pull saat npm run dev masih menyala atau kalau di PC rekanmu masih ada sisa folder .next\dev lama—apalagi commit
+  b74c191 yang akan di-pull rekanmu memang mengubah middleware.ts dan beberapa file route.ts sekaligus.
+
+  Ini gambaran jujurnya berdasarkan perilaku Next.js 16.3.5 (Turbopack) dan start.bat:216:
+
+  1. [Certain] Kenapa tadi bisa korup:
+  Di .next\dev kamu tadi masih tersisa file cache lama (11/23/2026) bercampur dengan perubahan middleware.ts dan route API, sehingga Turbopack dev server gagal memetakan route bersarang di bawah [id]. Di start.bat:216,
+  aplikasi langsung memanggil npm.cmd run dev tanpa membersihkan .next\dev.
+  2. [Likely] Kapan dia kambuh saat git pull di PC rekanmu:
+      • Risiko tinggi kambuh: kalau git pull dijalankan saat server Next.js masih berjalan, atau server sebelumnya pernah dimatikan paksa tanpa Ctrl+C, atau middleware.ts / struktur route berubah di antara versi lama
+      dan baru.
+      • Nyaris nol risiko kalau dilakukan 2 hal ini:
+          1. Pastikan start.bat / npm run dev di PC rekanmu dimatikan dulu sebelum git pull (lalu hapus .next\dev sekali setelah pull selesai).
+          2. Opsi permanen yang paling bersih: kalau mau, sebelum push nanti kita bisa selipkan 1 baris di start.bat:215 untuk menghapus .next\dev otomatis setiap kali launcher dibuka (if exist ".next\dev" rmdir /s /q
+          ".next\dev" — cuma menambah ~2–3 detik kompilasi awal per sesi, tapi route manifest dijamin selalu bersih 100%). Atau untuk PC rekan yang hanya pakai (bukan dev), pakai npm run build lalu npm run start.
+
+
+
+  Silakan lanjutkan penyesuaian yang kamu mau dulu—kabari saja bagian mana lagi yang mau diubah (dan apakah sekalian mau pasang auto-clean .next\dev di start.bat).
+
+────────────────────────────────────────────────────────────
+> saya ingin memuat auto update untuk ini. Ada versi 0.0.1 misal diatas super admin di pojok bawah kiri. Lalu sistem dapat mengenali jika ada update terbaru yang saya push ke github. Jika update dijalankan aplikasi akan
+  dimatikan lalu script  update akan dimulai. Bagaimana wak ?
+
+▸ Thought for 15s, 2.1k tokens
+
+  Boleh saja bikin auto-update di sidebar, tapi kalau kamu langsung menjalankan git pull atau taskkill langsung dari dalam server Next.js tanpa proses eksternal yang benar-benar terpisah, updater-nya bakal ikut mati
+  bersama Next.js sebelum git pull selesai, bentrok dengan file lock .next\dev, dan langsung gagal di PC rekanmu kalau foldernya belum punya .git (bekas download ZIP) atau punya editan lokal di next.config.ts.
+
+  Secara arsitektur fitur ini bisa dibuat rapi dan aman di Windows, asalkan mengikuti 5 aturan ini:
+
+  1. [Certain] Jangan biarkan semua user bisa mematikan server:
+      • Karena aplikasi bisa diakses bersama di LAN, tombol/API Update & Restart wajib dibatasi hanya untuk role === 'SUPERADMIN' (dan harus menolak request bila getQueueStatus() di lib/queue.ts masih punya job
+      deteksi yang sedang berjalan).
+  2. [Certain] Cara deteksi versi & update dari GitHub (v0.0.1 di atas blok Super Admin):
+      • Ubah "version" di package.json:3 (sekarang masih "1.0.0") menjadi "0.0.1", lalu tampilkan badge versi itu tepat di atas kotak user pada app/sidebar-nav.tsx:316-416.
+      • Penting: jangan cuma cek package.json versi 0.0.1 vs 0.0.2, karena kalau kamu git push perbaikan kecil tanpa menaikkan angka versi, sistem akan mengira tidak ada update. Paling aman: backend
+      /api/system/version (di-cache 5–10 menit agar tidak kena rate limit GitHub API) membandingkan versi package.json + commit SHA (git rev-parse --short HEAD) terhadap repo Subarjox/offline-tagflow branch main (via
+      api.github.com/repos/Subarjox/offline-tagflow/commits/main + raw.githubusercontent.com/.../package.json).
+  3. [Certain] Alur eksekusi "Matikan Aplikasi → Update → Nyalakan Lagi" yang aman di Windows:
+      • API POST /api/system/update (hanya SUPERADMIN) tidak menjalankan git pull sendiri. Ia cukup me-spawn skrip terpisah (scripts/self-update.bat) dengan detached: true, stdio: 'ignore', dan child.unref() sambil
+      mengirim PID proses server saat ini, lalu langsung balas JSON 202 Accepted ke browser.
+      • Urutan di dalam scripts/self-update.bat:
+          1. Tunggu 2 detik agar respons HTTP sempat diterima browser.
+          2. Matikan server Next.js (taskkill /PID <pid> /T /F) agar lock .next\dev & node_modules lepas total.
+          3. Hapus folder .next\dev yang lama (sekalian mencegah penyakit route 404 kambuh lagi!).
+          4. Jalankan git pull --ff-only origin main (dan kalau package-lock.json berubah, otomatis jalankan npm.cmd install).
+          5. Jalankan ulang start.bat (atau npm.cmd run dev).
+      • Sementara di browser, halaman menampilkan modal "Sedang update & restart server..." dan mem-polling /api/health tiap 2 detik sampai hidup lagi, lalu otomatis window.location.reload().
+  4. [Certain] Dua syarat agar tidak gagal di PC rekanmu:
+      • Folder harus repo Git: selama PC rekanmu sudah disambungkan ke Subarjox/offline-tagflow.git (opsi git init + fetch + reset --hard tadi), git pull di updater baru bisa jalan. Kalau folder masih murni ZIP tanpa
+      .git, updater harus mendeteksi dan menolak dengan pesan jelas (bukan diam-diam error).
+      • Pindahkan allowedDevOrigins ke .env.local: di next.config.ts:25, kalau setiap PC mengedit file ini dengan IP LAN masing-masing, git pull pada auto-update akan macet kena conflict. Sebaiknya next.config.ts:25
+      membaca variabel dari .env.local (ALLOWED_DEV_ORIGINS=...) supaya tiap PC bebas punya IP LAN sendiri tanpa mengotori Git.
+
+
+  (Catatan: repo GitHub kamu Subarjox/offline-tagflow perlu bersifat public untuk cek tanpa token, atau pakai GITHUB_TOKEN opsional di .env.local kalau repo dibuat private.)

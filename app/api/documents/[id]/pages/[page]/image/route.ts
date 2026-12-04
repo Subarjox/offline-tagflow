@@ -61,7 +61,7 @@ export async function GET(
 
     // Disk cache: halaman PDF immutable → render sekali, sajikan file sesudahnya.
     // Penting saat worker detection jalan bersamaan (render 5.0 berebut CPU).
-    const cacheName = `viewer-${id}-p${pageNumber}-s${scale}.png`;
+    const cacheName = `viewer-v2-${id}-p${pageNumber}-s${scale}.png`;
     try {
       if (await fileExists(cacheName)) {
         const cached = await getFile(cacheName) as unknown as Buffer;
