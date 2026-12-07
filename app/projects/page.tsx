@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo, Fragment } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -19,8 +19,22 @@ import {
   Key,
   Check,
   ArrowClockwise,
+  FileText,
+  FileCode,
+  UploadSimple,
+  Tag,
 } from '@phosphor-icons/react';
-import { Card, CardHeader, Button, Input } from '@/components/ui';
+import { Card, CardHeader, Button, Input, Badge } from '@/components/ui';
+import ProjectTagPicker, { ProjectTagItem, getTagPalette } from '@/components/projects/ProjectTagPicker';
+
+interface ProjectDocument {
+  id: string;
+  filename: string;
+  file_type?: string | null;
+  page_count?: number | null;
+  status?: string | null;
+  created_at?: string;
+}
 
 interface Project {
   id: string;
@@ -34,6 +48,8 @@ interface Project {
   cloned_from_id?: string | null;
   document_count?: number;
   detection_count?: number;
+  documents?: ProjectDocument[];
+  tags?: ProjectTagItem[];
   created_at: string;
 }
 
@@ -50,11 +66,14 @@ export default function ProjectsPage() {
   const [activeTab, setActiveTab] = useState<'my' | 'public'>('my');
 
   const [projects, setProjects] = useState<Project[]>([]);
+  const [allTags, setAllTags] = useState<ProjectTagItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
+  const [newTagIds, setNewTagIds] = useState<string[]>([]);
   const [newVisibility, setNewVisibility] = useState<'PRIVATE' | 'PUBLIC'>('PRIVATE');
+  const [filterTagId, setFilterTagId] = useState<string>('ALL');
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -64,11 +83,28 @@ export default function ProjectsPage() {
   // Edit State
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editTagIds, setEditTagIds] = useState<string[]>([]);
   const [savingEdit, setSavingEdit] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Clone State
   const [cloningId, setCloningId] = useState<string | null>(null);
+
+  // Accordion State
+  const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(new Set());
+
+  const toggleExpandedProject = (projectId: string) => {
+    setExpandedProjectIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(projectId)) {
+        next.delete(projectId);
+      } else {
+        next.add(projectId);
+      }
+      return next;
+    });
+  };
 
   // Share Modal State
   const [shareModalProject, setShareModalProject] = useState<Project | null>(null);
@@ -96,26 +132,128 @@ export default function ProjectsPage() {
       .catch(() => setCurrentUser(null));
   }, []);
 
+  const loadTags = useCallback(async () => {
+    try {
+      const r = await fetch('/api/project-tags');
+      if (!r.ok) return;
+      const data = await r.json();
+      setAllTags(Array.isArray(data) ? data : []);
+    } catch {
+      // ignore tag fetch failure
+    }
+  }, []);
+
   // Load Projects based on Tab
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const url = activeTab === 'my' ? '/api/projects?filter=my' : '/api/projects?filter=public';
-      const r = await fetch(url);
-      const data = await r.json();
+      const [projRes] = await Promise.all([fetch(url), loadTags()]);
+      const data = await projRes.json();
       setProjects(Array.isArray(data) ? data : []);
     } catch {
       setProjects([]);
     } finally {
       setLoading(false);
     }
-  }, [activeTab]);
+  }, [activeTab, loadTags]);
 
   useEffect(() => {
     setPage(1);
     load();
   }, [load]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [filterTagId]);
+
+  const filteredProjects = useMemo(() => {
+    if (filterTagId === 'ALL') return projects;
+    return projects.filter((p) => (p.tags ?? []).some((t) => t.id === filterTagId));
+  }, [projects, filterTagId]);
+
+  const handleCreateTag = async (name: string): Promise<ProjectTagItem | null> => {
+    try {
+      const res = await fetch('/api/project-tags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Gagal membuat tag');
+        return null;
+      }
+      setAllTags((prev) => {
+        if (prev.some((t) => t.id === data.id)) return prev;
+        return [...prev, data].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+      });
+      return data as ProjectTagItem;
+    } catch {
+      setError('Gagal membuat tag baru');
+      return null;
+    }
+  };
+
+  const handleUpdateTag = async (id: string, name: string): Promise<ProjectTagItem | null> => {
+    setError(null);
+    try {
+      const res = await fetch(`/api/project-tags/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Gagal mengubah nama tag');
+        return null;
+      }
+      setAllTags((prev) =>
+        prev
+          .map((t) => (t.id === id ? data : t))
+          .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+      );
+      setProjects((prev) =>
+        prev.map((proj) => ({
+          ...proj,
+          tags: (proj.tags ?? []).map((t) => (t.id === id ? data : t)),
+        }))
+      );
+      showSuccess(`Tag diubah menjadi "${data.name}"`);
+      return data as ProjectTagItem;
+    } catch {
+      setError('Gagal mengubah nama tag');
+      return null;
+    }
+  };
+
+  const handleDeleteTag = async (id: string): Promise<boolean> => {
+    setError(null);
+    try {
+      const res = await fetch(`/api/project-tags/${id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || 'Gagal menghapus tag');
+        return false;
+      }
+      setAllTags((prev) => prev.filter((t) => t.id !== id));
+      setNewTagIds((prev) => prev.filter((tid) => tid !== id));
+      setEditTagIds((prev) => prev.filter((tid) => tid !== id));
+      setFilterTagId((prev) => (prev === id ? 'ALL' : prev));
+      setProjects((prev) =>
+        prev.map((proj) => ({
+          ...proj,
+          tags: (proj.tags ?? []).filter((t) => t.id !== id),
+        }))
+      );
+      showSuccess(`Tag "${data.name || ''}" dihapus.`);
+      return true;
+    } catch {
+      setError('Gagal menghapus tag');
+      return false;
+    }
+  };
 
   const showSuccess = (msg: string) => {
     setSuccessMsg(msg);
@@ -135,6 +273,7 @@ export default function ProjectsPage() {
           name: newName.trim(),
           description: newDesc.trim() || null,
           visibility: newVisibility,
+          tag_ids: newTagIds,
         }),
       });
       if (!r.ok) {
@@ -143,6 +282,7 @@ export default function ProjectsPage() {
       }
       setNewName('');
       setNewDesc('');
+      setNewTagIds([]);
       showSuccess('Project created successfully!');
       await load();
     } catch (err: any) {
@@ -155,22 +295,32 @@ export default function ProjectsPage() {
   const handleEdit = (p: Project) => {
     setEditingId(p.id);
     setEditName(p.name);
+    setEditDesc(p.description || '');
+    setEditTagIds((p.tags ?? []).map((t) => t.id).slice(0, 3));
   };
 
   const handleSaveEdit = async () => {
     if (!editName.trim() || !editingId) return;
     setSavingEdit(true);
+    setError(null);
     try {
       const r = await fetch(`/api/projects/${editingId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: editName.trim() }),
+        body: JSON.stringify({
+          name: editName.trim(),
+          description: editDesc.trim(),
+          tag_ids: editTagIds,
+        }),
       });
-      if (r.ok) {
-        await load();
-        setEditingId(null);
-        showSuccess('Project name updated!');
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        setError(d.error || 'Gagal menyimpan perubahan project');
+        return;
       }
+      await load();
+      setEditingId(null);
+      showSuccess('Project updated!');
     } finally {
       setSavingEdit(false);
     }
@@ -339,10 +489,49 @@ export default function ProjectsPage() {
         </div>
       )}
 
+      {/* Error Notification */}
+      {error && (
+        <div
+          style={{
+            padding: '10px 16px',
+            background: 'var(--danger-soft, #FFE4E4)',
+            border: '1px solid var(--danger, #D13451)',
+            color: 'var(--danger, #D13451)',
+            borderRadius: 'var(--radius-md, 8px)',
+            fontSize: '13px',
+            fontWeight: 500,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            aria-label="Tutup pesan error"
+            style={{
+              border: 'none',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+            }}
+          >
+            <X size={14} weight="bold" />
+          </button>
+        </div>
+      )}
+
       {/* Tabs: My Workspace (Private) vs Public Projects */}
       <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid var(--border)', paddingBottom: '12px' }}>
         <button
-          onClick={() => setActiveTab('my')}
+          onClick={() => {
+            setActiveTab('my');
+            setEditingId(null);
+          }}
           style={{
             padding: '8px 18px',
             borderRadius: 'var(--radius-md, 8px)',
@@ -363,7 +552,10 @@ export default function ProjectsPage() {
         </button>
 
         <button
-          onClick={() => setActiveTab('public')}
+          onClick={() => {
+            setActiveTab('public');
+            setEditingId(null);
+          }}
           style={{
             padding: '8px 18px',
             borderRadius: 'var(--radius-md, 8px)',
@@ -392,14 +584,14 @@ export default function ProjectsPage() {
             subtitle="Buat ruang kerja proyek baru untuk dokumen P&ID Anda."
           />
           <form onSubmit={handleCreate} style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: 12 }}>
-            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'flex-start' }}>
               <Input
                 type="text"
                 placeholder="Nama Project, cth. Refinery Unit 04 Upgrade"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 maxLength={120}
-                style={{ flex: 2, minWidth: 260 }}
+                style={{ flex: 2, minWidth: 220 }}
               />
               <Input
                 type="text"
@@ -407,17 +599,30 @@ export default function ProjectsPage() {
                 value={newDesc}
                 onChange={(e) => setNewDesc(e.target.value)}
                 maxLength={200}
-                style={{ flex: 3, minWidth: 260 }}
+                style={{ flex: 2.5, minWidth: 220 }}
               />
+              <div style={{ flex: 2, minWidth: 230 }}>
+                <ProjectTagPicker
+                  availableTags={allTags}
+                  selectedTagIds={newTagIds}
+                  onChange={setNewTagIds}
+                  onCreateTag={handleCreateTag}
+                  onUpdateTag={handleUpdateTag}
+                  onDeleteTag={handleDeleteTag}
+                  maxTags={3}
+                  disabled={creating}
+                  placeholder="Tag project besar (maks 3)"
+                />
+              </div>
               <select
                 value={newVisibility}
                 onChange={(e) => setNewVisibility(e.target.value as any)}
                 style={{
-                  height: 38,
+                  height: 44,
                   padding: '0 12px',
-                  borderRadius: 'var(--radius-md, 8px)',
+                  borderRadius: 'var(--radius-input, 10px)',
                   border: '1px solid var(--border)',
-                  background: 'var(--surface-muted, #F8FAFC)',
+                  background: 'var(--surface-2, #F8FAFC)',
                   color: 'var(--foreground)',
                   fontSize: '13px',
                   fontWeight: 500,
@@ -432,7 +637,7 @@ export default function ProjectsPage() {
                 type="submit"
                 variant="primary"
                 disabled={creating || !newName.trim()}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
+                style={{ height: 44, display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
               >
                 <FolderPlus size={16} weight="bold" />
                 <span>{creating ? 'Creating…' : 'Create Project'}</span>
@@ -463,7 +668,7 @@ export default function ProjectsPage() {
 
       {/* Project list table */}
       <Card padding={0} style={{ overflow: 'hidden' }}>
-        <div style={{ padding: '20px 24px 16px' }}>
+        <div style={{ padding: '20px 24px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
           <CardHeader
             title={activeTab === 'my' ? 'My Private Projects' : 'Public Project Directory'}
             subtitle={
@@ -472,6 +677,52 @@ export default function ProjectsPage() {
                 : 'Proyek publik referensi yang dapat dilihat semua orang. Anda dapat meng-clone proyek ke workspace pribadi Anda.'
             }
           />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Tag size={15} style={{ color: 'var(--foreground-muted)' }} />
+            <select
+              value={filterTagId}
+              onChange={(e) => setFilterTagId(e.target.value)}
+              aria-label="Filter berdasarkan tag"
+              style={{
+                height: 34,
+                padding: '0 10px',
+                borderRadius: 'var(--radius-md, 8px)',
+                border: '1px solid var(--border)',
+                background: 'var(--surface-2, #F8FAFC)',
+                color: 'var(--foreground)',
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: 'pointer',
+                outline: 'none',
+              }}
+            >
+              <option value="ALL">Semua Tag ({projects.length})</option>
+              {allTags.map((t) => (
+                <option key={t.id} value={t.id}>
+                  #{t.name}
+                </option>
+              ))}
+            </select>
+            {filterTagId !== 'ALL' && (
+              <button
+                type="button"
+                onClick={() => setFilterTagId('ALL')}
+                style={{
+                  height: 34,
+                  padding: '0 10px',
+                  borderRadius: 'var(--radius-md, 8px)',
+                  border: '1px solid var(--border)',
+                  background: 'transparent',
+                  color: 'var(--foreground-muted)',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Reset
+              </button>
+            )}
+          </div>
         </div>
 
         <div style={{ width: '100%', overflowX: 'auto' }} className="document-table-wrapper">
@@ -514,66 +765,161 @@ export default function ProjectsPage() {
                     </div>
                   </td>
                 </tr>
-              ) : projects.length === 0 ? (
+              ) : filteredProjects.length === 0 ? (
                 <tr>
                   <td colSpan={5} style={{ padding: '48px 24px', textAlign: 'center', color: 'var(--foreground-muted)' }}>
-                    {activeTab === 'my'
+                    {filterTagId !== 'ALL'
+                      ? 'Tidak ada project dengan tag yang dipilih.'
+                      : activeTab === 'my'
                       ? 'Belum ada project private. Buat project baru di atas atau clone dari Public Projects.'
                       : 'Tidak ada project public.'}
                   </td>
                 </tr>
               ) : (
-                projects.slice((page - 1) * pageSize, page * pageSize).map((p) => {
+                filteredProjects.slice((page - 1) * pageSize, page * pageSize).map((p) => {
                   const isOwner = currentUser && (p.owner_id === currentUser.id || currentUser.role === 'ADMIN' || currentUser.role === 'SUPERADMIN');
+                  const isExpanded = expandedProjectIds.has(p.id);
+                  const projectDocs = Array.isArray(p.documents) ? p.documents : [];
+                  const projectTags = Array.isArray(p.tags) ? p.tags : [];
                   return (
+                    <Fragment key={p.id}>
                     <tr
-                      key={p.id}
                       style={{
-                        borderBottom: '1px solid var(--border)',
+                        borderBottom: isExpanded ? 'none' : '1px solid var(--border)',
                         transition: 'background-color 150ms ease',
                       }}
                       onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'var(--surface-2, #F8FAFC)'; }}
                       onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'transparent'; }}
                     >
-                      {/* Name & Visibility */}
+                      {/* Name, Accordion Toggle, Tags & Visibility */}
                       <td style={{ padding: '14px 24px', color: 'var(--foreground)' }}>
                         {editingId === p.id ? (
-                          <Input
-                            type="text"
-                            value={editName}
-                            onChange={(e) => setEditName(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleSaveEdit();
-                              if (e.key === 'Escape') setEditingId(null);
-                            }}
-                            autoFocus
-                            maxLength={120}
-                            style={{ height: 36, padding: '6px 12px', fontSize: '13px' }}
-                          />
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 420 }}>
+                            <Input
+                              type="text"
+                              value={editName}
+                              onChange={(e) => setEditName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleSaveEdit();
+                                if (e.key === 'Escape') setEditingId(null);
+                              }}
+                              autoFocus
+                              maxLength={120}
+                              placeholder="Nama project"
+                              style={{ height: 36, padding: '6px 12px', fontSize: '13px' }}
+                            />
+                            <Input
+                              type="text"
+                              value={editDesc}
+                              onChange={(e) => setEditDesc(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') setEditingId(null);
+                              }}
+                              maxLength={200}
+                              placeholder="Deskripsi singkat (opsional)"
+                              style={{ height: 34, padding: '6px 12px', fontSize: '12px' }}
+                            />
+                            <ProjectTagPicker
+                              inlinePanel
+                              availableTags={allTags}
+                              selectedTagIds={editTagIds}
+                              onChange={setEditTagIds}
+                              onCreateTag={handleCreateTag}
+                              onUpdateTag={handleUpdateTag}
+                              onDeleteTag={handleDeleteTag}
+                              maxTags={3}
+                              disabled={savingEdit}
+                              placeholder="Tag project besar (maks 3)"
+                            />
+                          </div>
                         ) : (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <span style={{ fontWeight: 600, fontSize: '14px' }}>{p.name}</span>
-                              <span
+                          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                            <button
+                              type="button"
+                              onClick={() => toggleExpandedProject(p.id)}
+                              aria-expanded={isExpanded}
+                              title={isExpanded ? 'Tutup daftar file' : 'Lihat daftar file PDF / DXF'}
+                              style={{
+                                width: 26,
+                                height: 26,
+                                marginTop: -1,
+                                borderRadius: 7,
+                                border: `1px solid ${isExpanded ? 'var(--primary)' : 'var(--border)'}`,
+                                background: isExpanded ? 'var(--primary-soft, #EEF2FF)' : 'var(--surface, #FFFFFF)',
+                                color: isExpanded ? 'var(--primary, #3451D1)' : 'var(--foreground-muted)',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                cursor: 'pointer',
+                                flexShrink: 0,
+                                transition: 'all 150ms ease',
+                              }}
+                            >
+                              <CaretRight
+                                size={13}
+                                weight="bold"
                                 style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 4,
-                                  fontSize: 11,
-                                  fontWeight: 600,
-                                  padding: '2px 8px',
-                                  borderRadius: 999,
-                                  background: p.visibility === 'PUBLIC' ? 'var(--success-soft, #ECFDF5)' : 'var(--surface-muted, #F1F5F9)',
-                                  color: p.visibility === 'PUBLIC' ? 'var(--success, #059669)' : 'var(--foreground-muted)',
+                                  transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
+                                  transition: 'transform 150ms ease',
                                 }}
-                              >
-                                {p.visibility === 'PUBLIC' ? <Globe size={11} /> : <Lock size={11} />}
-                                {p.visibility}
-                              </span>
+                              />
+                            </button>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <span style={{ fontWeight: 600, fontSize: '14px' }}>{p.name}</span>
+                                <span
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    padding: '2px 8px',
+                                    borderRadius: 999,
+                                    background: p.visibility === 'PUBLIC' ? 'var(--success-soft, #ECFDF5)' : 'var(--surface-muted, #F1F5F9)',
+                                    color: p.visibility === 'PUBLIC' ? 'var(--success, #059669)' : 'var(--foreground-muted)',
+                                  }}
+                                >
+                                  {p.visibility === 'PUBLIC' ? <Globe size={11} /> : <Lock size={11} />}
+                                  {p.visibility}
+                                </span>
+                              </div>
+                              {p.description && (
+                                <span style={{ fontSize: 12, color: 'var(--foreground-muted)' }}>{p.description}</span>
+                              )}
+                              {projectTags.length > 0 && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                                  {projectTags.map((tag) => {
+                                    const palette = getTagPalette(tag.name);
+                                    const isActiveFilter = filterTagId === tag.id;
+                                    return (
+                                      <button
+                                        key={tag.id}
+                                        type="button"
+                                        onClick={() => setFilterTagId(isActiveFilter ? 'ALL' : tag.id)}
+                                        title={isActiveFilter ? 'Klik untuk hapus filter tag' : `Filter project dengan tag "${tag.name}"`}
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: 4,
+                                          padding: '2px 8px',
+                                          borderRadius: 999,
+                                          border: `1px solid ${isActiveFilter ? 'var(--primary, #3451D1)' : palette.border}`,
+                                          background: palette.bg,
+                                          color: palette.text,
+                                          fontSize: 11,
+                                          fontWeight: 600,
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        <Tag size={10} weight="bold" />
+                                        <span>{tag.name}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
-                            {p.description && (
-                              <span style={{ fontSize: 12, color: 'var(--foreground-muted)' }}>{p.description}</span>
-                            )}
                           </div>
                         )}
                       </td>
@@ -592,7 +938,7 @@ export default function ProjectsPage() {
 
                       {/* Scope Count */}
                       <td style={{ padding: '14px 20px', color: 'var(--foreground-muted)', whiteSpace: 'nowrap' }}>
-                        <span>{p.document_count ?? 0} docs · {p.detection_count ?? 0} assets</span>
+                        <span>{p.document_count ?? projectDocs.length} docs · {p.detection_count ?? 0} assets</span>
                       </td>
 
                       {/* Created Date */}
@@ -692,6 +1038,141 @@ export default function ProjectsPage() {
                         )}
                       </td>
                     </tr>
+                    {isExpanded && (
+                      <tr style={{ background: 'var(--surface-2, #F8FAFC)', borderBottom: '1px solid var(--border)' }}>
+                        <td colSpan={5} style={{ padding: '12px 24px 16px 32px' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 10,
+                              padding: '12px 16px',
+                              borderRadius: 'var(--radius-md, 10px)',
+                              border: '1px solid var(--border)',
+                              background: 'var(--surface, #FFFFFF)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', paddingBottom: 4 }}>
+                              <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--foreground-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                                Dokumen di Project ({projectDocs.length})
+                              </span>
+                              {isOwner && (
+                                <Link href={`/documents?project_id=${p.id}`} style={{ textDecoration: 'none' }}>
+                                  <Button
+                                    variant="primary"
+                                    style={{
+                                      height: 38,
+                                      padding: '0 16px',
+                                      fontSize: 13,
+                                      fontWeight: 600,
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 7,
+                                    }}
+                                  >
+                                    <UploadSimple size={15} weight="bold" />
+                                    Upload / Kelola Dokumen
+                                  </Button>
+                                </Link>
+                              )}
+                            </div>
+
+                            {projectDocs.length === 0 ? (
+                              <div style={{ fontSize: 13, color: 'var(--foreground-muted)', padding: '6px 0' }}>
+                                Belum ada file PDF atau DXF di project ini.
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 12, paddingTop: 4, paddingBottom: 4 }}>
+                                {projectDocs.map((doc) => {
+                                  const isDxf =
+                                    doc.file_type?.toLowerCase() === 'dxf' ||
+                                    doc.filename.toLowerCase().endsWith('.dxf');
+                                  const docStatus = (doc.status || 'UPLOADED').toUpperCase();
+                                  const statusTone =
+                                    docStatus === 'DONE' || docStatus === 'READY'
+                                      ? 'success'
+                                      : docStatus === 'PROCESSING'
+                                      ? 'info'
+                                      : docStatus === 'FAILED'
+                                      ? 'danger'
+                                      : 'neutral';
+                                  const statusLabel =
+                                    docStatus === 'DONE' || docStatus === 'READY' ? 'Ready' : docStatus;
+
+                                  return (
+                                    <Link
+                                      key={doc.id}
+                                      href={`/detection?project_id=${p.id}&document_id=${doc.id}`}
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        gap: 12,
+                                        padding: '10px 14px',
+                                        borderRadius: 8,
+                                        border: '1px solid var(--border)',
+                                        background: 'var(--surface-2, #F8FAFC)',
+                                        textDecoration: 'none',
+                                        color: 'var(--foreground)',
+                                        transition: 'border-color 150ms ease, background-color 150ms ease',
+                                      }}
+                                      onMouseEnter={(e) => {
+                                        e.currentTarget.style.borderColor = 'var(--primary, #3451D1)';
+                                        e.currentTarget.style.backgroundColor = 'var(--primary-soft, #EEF2FF)';
+                                      }}
+                                      onMouseLeave={(e) => {
+                                        e.currentTarget.style.borderColor = 'var(--border)';
+                                        e.currentTarget.style.backgroundColor = 'var(--surface-2, #F8FAFC)';
+                                      }}
+                                    >
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                                        <span style={{ color: 'var(--primary)', display: 'inline-flex', flexShrink: 0 }}>
+                                          {isDxf ? <FileCode size={16} /> : <FileText size={16} />}
+                                        </span>
+                                        <span
+                                          title={doc.filename}
+                                          style={{
+                                            fontSize: 13,
+                                            fontWeight: 600,
+                                            overflow: 'hidden',
+                                            textOverflow: 'ellipsis',
+                                            whiteSpace: 'nowrap',
+                                          }}
+                                        >
+                                          {doc.filename}
+                                        </span>
+                                        <Badge tone={isDxf ? 'info' : 'primary'}>
+                                          {isDxf ? 'DXF' : 'PDF'}
+                                        </Badge>
+                                        <span style={{ fontSize: 12, color: 'var(--foreground-muted)', whiteSpace: 'nowrap' }}>
+                                          {isDxf ? 'Drawing' : `${doc.page_count ?? 1} hal`}
+                                        </span>
+                                        <Badge tone={statusTone}>{statusLabel}</Badge>
+                                      </div>
+                                      <span
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: 4,
+                                          fontSize: 12,
+                                          fontWeight: 600,
+                                          color: 'var(--primary, #3451D1)',
+                                          whiteSpace: 'nowrap',
+                                          flexShrink: 0,
+                                        }}
+                                      >
+                                        Detection <ArrowSquareOut size={13} weight="bold" />
+                                      </span>
+                                    </Link>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })
               )}
@@ -700,16 +1181,16 @@ export default function ProjectsPage() {
         </div>
 
         {/* Pagination */}
-        {projects.length > pageSize && (
+        {filteredProjects.length > pageSize && (
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '14px 24px', borderTop: '1px solid var(--border)' }}>
             <span style={{ fontSize: '12px', color: 'var(--foreground-muted)' }}>
-              Showing {(page - 1) * pageSize + 1} to {Math.min(page * pageSize, projects.length)} of {projects.length}
+              Showing {(page - 1) * pageSize + 1} to {Math.min(page * pageSize, filteredProjects.length)} of {filteredProjects.length}
             </span>
             <div style={{ display: 'flex', gap: 8 }}>
               <Button variant="secondary" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page === 1} style={{ height: 30, padding: '0 8px' }}>
                 <CaretLeft size={14} />
               </Button>
-              <Button variant="secondary" onClick={() => setPage((p) => p + 1)} disabled={page * pageSize >= projects.length} style={{ height: 30, padding: '0 8px' }}>
+              <Button variant="secondary" onClick={() => setPage((p) => p + 1)} disabled={page * pageSize >= filteredProjects.length} style={{ height: 30, padding: '0 8px' }}>
                 <CaretRight size={14} />
               </Button>
             </div>

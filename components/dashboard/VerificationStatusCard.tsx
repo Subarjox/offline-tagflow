@@ -181,7 +181,8 @@ export default function VerificationStatusCard({
             </span>
           ) : quota.data?.balance !== undefined ? (
             <span style={{ fontWeight: 600, color: 'var(--foreground)' }}>
-              {quota.data.balance} {quota.data.currency ?? 'Tokens'}
+              {String(quota.data.currency || '').toUpperCase() === 'USD' ? '$' : ''}
+              {quota.data.balance} {quota.data.currency ?? 'USD'}
             </span>
           ) : null}
         </div>

@@ -56,6 +56,7 @@ interface MdoRecord {
   bbox_w: number | null;
   bbox_h: number | null;
   pid_page: number | null;
+  pdf_coordinates_px?: string | null;
 }
 
 const cardStyle: React.CSSProperties = {
@@ -731,6 +732,7 @@ function MdoContent() {
                 <th style={{ padding: '8px 10px', width: 130 }}>Of</th>
                 <th style={{ padding: '8px 10px', width: 110 }}>At</th>
                 <th style={{ padding: '8px 10px' }}>Description (Accenture Rule)</th>
+                <th style={{ padding: '8px 10px', width: 205 }}>PDF Coordinates (px)</th>
                 <th style={{ padding: '8px 10px', width: 90, textAlign: 'center' }}>Status</th>
                 <th style={{ padding: '8px 10px', width: 100, textAlign: 'center' }}>Actions</th>
               </tr>
@@ -738,7 +740,7 @@ function MdoContent() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={12} style={{ padding: 60, textAlign: 'center' }}>
+                  <td colSpan={13} style={{ padding: 60, textAlign: 'center' }}>
                     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16 }}>
                       <div
                         style={{
@@ -759,7 +761,7 @@ function MdoContent() {
                 </tr>
               ) : records.length === 0 ? (
                 <tr>
-                  <td colSpan={12} style={{ padding: 48, textAlign: 'center' }}>
+                  <td colSpan={13} style={{ padding: 48, textAlign: 'center' }}>
                     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
                       <p style={{ margin: 0, fontSize: 14, fontWeight: 600, color: 'var(--foreground)' }}>
                         Belum ada data MDO untuk dokumen ini.
@@ -789,7 +791,7 @@ function MdoContent() {
                 </tr>
               ) : filteredRecords.length === 0 ? (
                 <tr>
-                  <td colSpan={12} style={{ padding: 32, textAlign: 'center', color: 'var(--foreground-muted)' }}>
+                  <td colSpan={13} style={{ padding: 32, textAlign: 'center', color: 'var(--foreground-muted)' }}>
                     Tidak ada aset yang cocok dengan filter / pencarian.
                   </td>
                 </tr>
@@ -877,6 +879,19 @@ function MdoContent() {
                           }}
                         >
                           {r.description || '-'}
+                        </span>
+                      </td>
+
+                      {/* 10. PDF Coordinates (px) */}
+                      <td style={{ padding: '7px 10px', whiteSpace: 'nowrap' }}>
+                        <span
+                          style={{
+                            fontFamily: 'ui-monospace, monospace',
+                            fontSize: 11,
+                            color: r.pdf_coordinates_px ? 'var(--foreground)' : 'var(--foreground-muted)',
+                          }}
+                        >
+                          {r.pdf_coordinates_px || '-'}
                         </span>
                       </td>
 

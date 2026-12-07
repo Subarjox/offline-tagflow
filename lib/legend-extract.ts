@@ -9,8 +9,9 @@
 import path from 'path';
 import fs from 'fs';
 import sharp, { type OverlayOptions } from 'sharp';
-import { getAiConfig } from '@/lib/ai-config';
-import { runAntigravityHeadless, resolveValidAgyModel, AgyFatalError } from '@/lib/antigravity-headless-client';
+import { getAiConfig, getActiveModelName, type AiConfig } from '@/lib/ai-config';
+import { runVisionTask, isFatalVisionError, type RunVisionTaskResult } from '@/lib/ai-providers';
+import { resolveValidAgyModel } from '@/lib/antigravity-headless-client';
 import {
   buildRegions,
   regionPixelRect,
@@ -168,37 +169,51 @@ function readValidDiskJsonArray(filePath: string, key: string): unknown[] | null
 }
 
 async function runLegendAgyWithDiskRecovery(opts: {
-  prompt: string;
+  agyPrompt: string;
+  apiPrompt: string;
+  imagePaths: string[];
+  aiConfig: AiConfig;
   model?: string;
   timeoutMs: number;
   logLabel: string;
   diskJsonPath: string;
   arrayKey: string;
   contextLabel: string;
-}): Promise<{ items: unknown[]; agyRes: Awaited<ReturnType<typeof runAntigravityHeadless>> | null }> {
+}): Promise<{ items: unknown[]; agyRes: RunVisionTaskResult | null }> {
   let items: unknown[] = [];
-  let agyRes: Awaited<ReturnType<typeof runAntigravityHeadless>> | null = null;
+  let agyRes: RunVisionTaskResult | null = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      agyRes = await runAntigravityHeadless({
-        prompt: opts.prompt,
+      agyRes = await runVisionTask({
+        agyPrompt: opts.agyPrompt,
+        apiPrompt: opts.apiPrompt,
+        imagePaths: opts.imagePaths,
+        aiConfig: opts.aiConfig,
         model: opts.model,
         effort: 'low',
         timeoutMs: opts.timeoutMs,
         logLabel: opts.logLabel,
       });
-      const diskArr = readValidDiskJsonArray(opts.diskJsonPath, opts.arrayKey);
-      if (diskArr) items = diskArr;
+      if (opts.aiConfig.provider === 'agy_headless') {
+        const diskArr = readValidDiskJsonArray(opts.diskJsonPath, opts.arrayKey);
+        if (diskArr) items = diskArr;
+      } else {
+        const parsed = (agyRes.parsedJson as Record<string, unknown> | null) || parseJsonResponse(agyRes.rawResponse);
+        const arr = parsed?.[opts.arrayKey];
+        if (Array.isArray(arr)) items = arr;
+      }
       break;
     } catch (err) {
-      if (err instanceof AgyFatalError) {
+      if (isFatalVisionError(err)) {
         throw err;
       }
-      const diskArr = readValidDiskJsonArray(opts.diskJsonPath, opts.arrayKey);
-      if (diskArr) {
-        items = diskArr;
-        console.warn(`[legend-extract] ${opts.contextLabel} timed out/failed, recovered ${items.length} items from disk`);
-        break;
+      if (opts.aiConfig.provider === 'agy_headless') {
+        const diskArr = readValidDiskJsonArray(opts.diskJsonPath, opts.arrayKey);
+        if (diskArr) {
+          items = diskArr;
+          console.warn(`[legend-extract] ${opts.contextLabel} timed out/failed, recovered ${items.length} items from disk`);
+          break;
+        }
       }
       const msg = err instanceof Error ? err.message : String(err);
       if (attempt === 1) {
@@ -228,8 +243,11 @@ export async function extractLegendSymbolsFromPng(
   // inspects ~25-35 crisp symbols instead of choking on an 8192-token stdout limit.
   const regions = imgW >= 400 && imgH >= 400 ? buildRegions(2, 2, 0.12) : buildRegions(1, 1, 0);
   const allSymbols: ParsedSymbol[] = [];
-  const aiCfg = await getAiConfig();
-  const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
+  const aiCfg = await getAiConfig({ force: true });
+  const activeModel =
+    aiCfg.provider === 'agy_headless'
+      ? await resolveValidAgyModel(aiCfg.geminiModel)
+      : getActiveModelName(aiCfg);
 
   for (let rIdx = 0; rIdx < regions.length; rIdx++) {
     const region = regions[rIdx];
@@ -239,7 +257,7 @@ export async function extractLegendSymbolsFromPng(
       current: rIdx + 1,
       total: regions.length,
       pct,
-      message: `Menganalisis simbol legend wilayah ${rIdx + 1}/${regions.length} (${region.label}) via AGY...`,
+      message: `Menganalisis simbol legend wilayah ${rIdx + 1}/${regions.length} (${region.label}) via ${aiCfg.provider === 'agy_headless' ? 'AGY' : aiCfg.provider}...`,
     });
 
     const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -261,10 +279,7 @@ export async function extractLegendSymbolsFromPng(
       const normImgPath = regionImgPath.replace(/\\/g, '/');
       const normJsonPath = regionJsonPath.replace(/\\/g, '/');
 
-      const prompt = `Use your read_file tool to inspect the cropped P&ID legend region image (${region.label}) located at:
-"${normImgPath}"
-
-Analyze THIS region thoroughly and extract EVERY physical equipment, valve, line/fitting, actuator, and instrument legend symbol whose graphic and label are visible here.
+      const legendInstruction = `Analyze THIS cropped P&ID legend region (${region.label}) thoroughly and extract EVERY physical equipment, valve, line/fitting, actuator, and instrument legend symbol whose graphic and label are visible here.
 Skip pure text notes/revision tables that have no graphic symbol.
 
 For each symbol, provide:
@@ -278,14 +293,9 @@ For each symbol, provide:
    - actuator: "none" | "handwheel" | "diaphragm" | "solenoid" | "piston" | "spring" | "lever" | "motor"
    - modifiers: array of details e.g. ["directional_arrow", "flanged_ends", "solid_filled_triangles", "hollow_triangles", "dashed_line"]
    - visualSummary: One concise sentence describing the exact distinguishing graphic geometry.
-6. bbox: Normalized coordinates { "x": number, "y": number, "width": number, "height": number } in 0-1000 space OF THIS CROPPED IMAGE tightly surrounding ONLY the graphic symbol itself (not the long text label beside it).
+6. bbox: Normalized coordinates { "x": number, "y": number, "width": number, "height": number } in 0-1000 space OF THIS CROPPED IMAGE tightly surrounding ONLY the graphic symbol itself (not the long text label beside it).`;
 
-SAVE YOUR RESULT DIRECTLY TO DISK:
-Use your write_file tool to write compact JSON (minimal whitespace) to:
-"${normJsonPath}"
-
-JSON schema:
-{
+      const legendSchema = `{
   "symbols": [
     {
       "name": "Gate Valve",
@@ -302,12 +312,34 @@ JSON schema:
       "bbox": { "x": 120, "y": 45, "width": 55, "height": 30 }
     }
   ]
-}
+}`;
+
+      const agyPrompt = `Use your read_file tool to inspect the cropped P&ID legend region image (${region.label}) located at:
+"${normImgPath}"
+
+${legendInstruction}
+
+SAVE YOUR RESULT DIRECTLY TO DISK:
+Use your write_file tool to write compact JSON (minimal whitespace) to:
+"${normJsonPath}"
+
+JSON schema:
+${legendSchema}
 
 After calling write_file, reply "REGION_SAVED".`;
 
+      const apiPrompt = `Inspect the attached cropped P&ID legend region image (${region.label}).
+
+${legendInstruction}
+
+Return ONLY valid JSON matching this schema (no markdown fences):
+${legendSchema}`;
+
       const { items: recoveredList, agyRes: res } = await runLegendAgyWithDiskRecovery({
-        prompt,
+        agyPrompt,
+        apiPrompt,
+        imagePaths: [regionImgPath],
+        aiConfig: aiCfg,
         model: activeModel,
         timeoutMs: 240_000,
         logLabel: `legend-p${page}-r${rIdx}`,
@@ -345,6 +377,7 @@ After calling write_file, reply "REGION_SAVED".`;
         });
       }
     } catch (err) {
+      if (isFatalVisionError(err)) throw err;
       console.error(`[legend-extract] Page ${page} region ${rIdx} failed:`, err);
     } finally {
       try {
@@ -383,10 +416,7 @@ export async function describeSingleLegendSymbolCrop(
     const normalizedPath = tempFilePath.replace(/\\/g, '/');
     const label = meta.symbol_name || meta.asset_type;
 
-    const prompt = `Use your read_file tool to inspect this cropped P&ID legend symbol image at:
-"${normalizedPath}"
-
-Symbol label: "${label}" (Category: "${meta.asset_type}").
+    const bodyDescPrompt = `Symbol label: "${label}" (Category: "${meta.asset_type}").
 
 Describe the EXACT visual geometry visible inside this symbol crop so an automated P&ID detector can reliably distinguish it from visually similar symbols (e.g. Gate vs Ball vs Globe vs Check valve).
 
@@ -399,10 +429,25 @@ RETURN ONLY A VALID JSON OBJECT:
   "visualSummary": "One concise sentence describing the exact graphic lines/shapes visible in this crop."
 }`;
 
-    const aiCfg = await getAiConfig();
-    const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
-    const res = await runAntigravityHeadless({
-      prompt,
+    const agyPrompt = `Use your read_file tool to inspect this cropped P&ID legend symbol image at:
+"${normalizedPath}"
+
+${bodyDescPrompt}`;
+
+    const apiPrompt = `Inspect the attached cropped P&ID legend symbol image.
+
+${bodyDescPrompt}`;
+
+    const aiCfg = await getAiConfig({ force: true });
+    const activeModel =
+      aiCfg.provider === 'agy_headless'
+        ? await resolveValidAgyModel(aiCfg.geminiModel)
+        : getActiveModelName(aiCfg);
+    const res = await runVisionTask({
+      agyPrompt,
+      apiPrompt,
+      imagePaths: [tempFilePath],
+      aiConfig: aiCfg,
       model: activeModel,
       effort: 'low',
       timeoutMs: 90_000,
@@ -451,8 +496,11 @@ export async function describeLegendSymbolCrops(
   const CELL_H = HEADER_H + IMG_H + 8;
 
   const totalBatches = Math.ceil(items.length / BATCH_SIZE);
-  const aiCfg = await getAiConfig();
-  const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
+  const aiCfg = await getAiConfig({ force: true });
+  const activeModel =
+    aiCfg.provider === 'agy_headless'
+      ? await resolveValidAgyModel(aiCfg.geminiModel)
+      : getActiveModelName(aiCfg);
 
   for (let bIdx = 0; bIdx < totalBatches; bIdx++) {
     const batch = items.slice(bIdx * BATCH_SIZE, (bIdx + 1) * BATCH_SIZE);
@@ -524,19 +572,12 @@ export async function describeLegendSymbolCrops(
         .map((it, idx) => `- #${idx}: "${it.symbol_name || it.asset_type}" (Category: ${it.asset_type})`)
         .join('\n');
 
-      const prompt = `Use your read_file tool to inspect the labeled legend symbol contact sheet at:
-"${sheetPath.replace(/\\/g, '/')}"
-
-This grid contains ${batch.length} cropped symbols from a single company's P&ID legend, labeled [#0] through [#${batch.length - 1}]:
+      const batchCorePrompt = `This grid contains ${batch.length} cropped symbols from a single company's P&ID legend, labeled [#0] through [#${batch.length - 1}]:
 ${legendList}
 
-Compare the symbols side-by-side and extract a crisp, discriminating visual fingerprint for EVERY index (0 to ${batch.length - 1}) so an automated P&ID detector can tell similar symbols apart on dense drawings (especially valves with similar bowtie bodies, filled vs hollow shapes, diagonal slashes, actuators, or arrows).
+Compare the symbols side-by-side and extract a crisp, discriminating visual fingerprint for EVERY index (0 to ${batch.length - 1}) so an automated P&ID detector can tell similar symbols apart on dense drawings (especially valves with similar bowtie bodies, filled vs hollow shapes, diagonal slashes, actuators, or arrows).`;
 
-Use your write_file tool to write the complete JSON to:
-"${outJsonPath.replace(/\\/g, '/')}"
-
-Schema:
-{
+      const batchSchema = `{
   "items": [
     {
       "index": 0,
@@ -547,12 +588,33 @@ Schema:
       "visualSummary": "Concise visual description contrasting how THIS symbol looks compared to neighbors."
     }
   ]
-}
+}`;
+
+      const agyPrompt = `Use your read_file tool to inspect the labeled legend symbol contact sheet at:
+"${sheetPath.replace(/\\/g, '/')}"
+
+${batchCorePrompt}
+
+Use your write_file tool to write the complete JSON to:
+"${outJsonPath.replace(/\\/g, '/')}"
+
+Schema:
+${batchSchema}
 
 After calling write_file, reply "SHEET_DONE".`;
 
+      const apiPrompt = `Inspect the attached labeled legend symbol contact sheet image.
+
+${batchCorePrompt}
+
+Return ONLY valid JSON matching this schema (no markdown fences):
+${batchSchema}`;
+
       const { items: recoveredItems, agyRes } = await runLegendAgyWithDiskRecovery({
-        prompt,
+        agyPrompt,
+        apiPrompt,
+        imagePaths: [sheetPath],
+        aiConfig: aiCfg,
         model: activeModel,
         timeoutMs: 240_000,
         logLabel: `legend-describe-b${bIdx}`,
@@ -579,6 +641,7 @@ After calling write_file, reply "SHEET_DONE".`;
         }
       }
     } catch (err) {
+      if (isFatalVisionError(err)) throw err;
       console.warn(`[legend-extract] Batch ${bIdx} describe failed:`, err);
     } finally {
       try {

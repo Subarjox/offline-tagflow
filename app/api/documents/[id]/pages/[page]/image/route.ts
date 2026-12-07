@@ -10,6 +10,36 @@ export const maxDuration = 60;
 // Worker uses 4.0 for AI analysis; viewer uses 4.0 for sharp non-pixelated zoom display.
 const DEFAULT_VIEWER_SCALE = 4.0;
 
+type RenderedPage = { png: Buffer; width: number; height: number };
+
+const inFlightRenders: Map<string, Promise<RenderedPage>> =
+  (globalThis as Record<string, unknown>).__tagflowInFlightPageRenders as Map<string, Promise<RenderedPage>> ||
+  new Map<string, Promise<RenderedPage>>();
+(globalThis as Record<string, unknown>).__tagflowInFlightPageRenders = inFlightRenders;
+
+function renderWithSingleflight(
+  cacheKey: string,
+  cacheName: string,
+  buf: Buffer,
+  pageNumber: number,
+  scale: number,
+): Promise<RenderedPage> {
+  const existing = inFlightRenders.get(cacheKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const result = await renderPageToPng(buf, pageNumber, scale);
+    // Atomic cache write (via temp file + rename in storage) before releasing lock
+    await saveFile(cacheName, result.png).catch(() => {});
+    return result;
+  })().finally(() => {
+    inFlightRenders.delete(cacheKey);
+  });
+
+  inFlightRenders.set(cacheKey, task);
+  return task;
+}
+
 function pngHeaders(pngBuf: Buffer, cacheHit: boolean) {
   return {
     'Content-Type': 'image/png',
@@ -74,11 +104,14 @@ export async function GET(
       /* cache read gagal → render ulang */
     }
 
-    const result = await renderPageToPng(buf, pageNumber, scale);
+    const result = await renderWithSingleflight(
+      `${id}:${pageNumber}:${scale}`,
+      cacheName,
+      buf,
+      pageNumber,
+      scale,
+    );
     const pngBuf = result.png;
-
-    // Simpan cache best-effort (jangan gagalkan response)
-    saveFile(cacheName, pngBuf).catch(() => {});
 
     return new NextResponse(new Uint8Array(pngBuf), {
       status: 200,

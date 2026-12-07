@@ -1,10 +1,10 @@
 /**
  * Structured Feature Extractor (Offline-Tagflow)
  *
- * Uses Antigravity Headless CLI to extract structured visual attributes from a symbol crop.
+ * Routes via unified Vision Task runner (AGY CLI or configured API Key provider).
  */
 
-import { runAntigravityHeadless, resolveValidAgyModel } from '@/lib/antigravity-headless-client';
+import { runVisionTask } from '@/lib/ai-providers';
 import { getAiConfig } from '@/lib/ai-config';
 
 export interface SymbolFeatures {
@@ -35,15 +35,18 @@ const FEATURE_PROMPT = `Analyze this P&ID symbol and return ONLY structured visu
 }`;
 
 export async function extractSymbolFeatures(
-  _imageBase64: string
+  imageBase64: string
 ): Promise<SymbolFeatures | null> {
   try {
     const aiCfg = await getAiConfig();
-    const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
-    const res = await runAntigravityHeadless({
-      prompt: FEATURE_PROMPT,
+    const res = await runVisionTask({
+      agyPrompt: FEATURE_PROMPT,
+      apiPrompt: FEATURE_PROMPT,
+      images: imageBase64 ? [{ base64: imageBase64, mimeType: 'image/png' }] : [],
+      aiConfig: aiCfg,
       effort: 'low',
-      model: activeModel,
+      responseFormat: 'json',
+      logLabel: 'feature-extract',
     });
 
     if (res.parsedJson && typeof res.parsedJson === 'object') {

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import db from '@/lib/db';
+import { expireStaleDetectionJobs } from '@/lib/queue';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,12 +20,8 @@ interface JobRow {
 
 export async function GET() {
   try {
-    // 0. Auto-expire stale PROCESSING jobs older than 2 hours (e.g. from server crash)
-    await db.query(
-      `UPDATE detection_jobs
-       SET status = 'FAILED', completed_at = NOW(), error_detail = 'Job timed out after exceeding maximum duration'
-       WHERE status = 'PROCESSING' AND started_at < NOW() - INTERVAL '2 hours'`
-    );
+    // 0. Auto-expire stale PROCESSING (>12m no heartbeat) & QUEUED (>15m) jobs safely
+    await expireStaleDetectionJobs();
 
     // 1. Fetch currently active job (status = 'PROCESSING')
     const activeResult = await db.query(

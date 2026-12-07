@@ -1,6 +1,6 @@
-// Simple in-memory rate limiter — per-IP fixed window
-// Replace with Redis-backed limiter when scaled
+// Simple in-memory rate limiter — per-IP fixed window with bounded memory cap
 const limits = new Map<string, { count: number; reset: number }>();
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
 
 export function checkRateLimit(
   key: string,
@@ -10,6 +10,15 @@ export function checkRateLimit(
   const now = Date.now();
   const entry = limits.get(key);
   if (!entry || now > entry.reset) {
+    if (!entry && limits.size >= MAX_RATE_LIMIT_ENTRIES) {
+      for (const [k, v] of limits.entries()) {
+        if (now > v.reset) limits.delete(k);
+      }
+      if (limits.size >= MAX_RATE_LIMIT_ENTRIES) {
+        const oldestKey = limits.keys().next().value;
+        if (oldestKey !== undefined) limits.delete(oldestKey);
+      }
+    }
     limits.set(key, { count: 1, reset: now + windowMs });
     return { allowed: true, remaining: maxRequests - 1, resetMs: windowMs };
   }

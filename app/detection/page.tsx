@@ -150,6 +150,13 @@ function DetectionContent() {
     fullScanBlockedMessage?: string | null;
     warningMessage: string | null;
   } | null>(null);
+  const [providerQuota, setProviderQuota] = useState<{
+    provider: string;
+    balance?: string | number;
+    currency?: string;
+    isAvailable?: boolean;
+    message?: string;
+  } | null>(null);
   const quotaWarnedRef = useRef(false);
   const isRegionQuotaBlocked = Boolean(agyQuota?.available && agyQuota?.isExhausted);
   const isFullScanQuotaBlocked = Boolean(agyQuota?.available && (agyQuota?.isFullScanBlocked || agyQuota?.isExhausted));
@@ -576,6 +583,13 @@ function DetectionContent() {
       const res = await fetch(force ? '/api/quota?force=true' : '/api/quota');
       if (!res.ok) return;
       const body = await res.json();
+      setProviderQuota({
+        provider: String(body?.provider || 'agy_headless'),
+        balance: body?.data?.balance,
+        currency: body?.data?.currency,
+        isAvailable: body?.data?.isAvailable,
+        message: body?.message,
+      });
       const q = body?.data?.agyUsage;
       if (q && typeof q === 'object') {
         setAgyQuota(q);
@@ -591,6 +605,8 @@ function DetectionContent() {
             toast.info(q.warningMessage, 6500);
           }
         }
+      } else {
+        setAgyQuota(null);
       }
     } catch {
       // ignore quota poll errors
@@ -1338,6 +1354,39 @@ function DetectionContent() {
               }}
             >
               AGY: 5j {agyQuota.fiveHourPct ?? '-'}% · 7h {agyQuota.weeklyPct ?? '-'}%
+            </button>
+          )}
+          {providerQuota && providerQuota.provider !== 'agy_headless' && (
+            <button
+              type="button"
+              onClick={() => fetchQuota(true)}
+              title={providerQuota.message || `Klik untuk refresh status ${providerQuota.provider}`}
+              style={{
+                padding: '3px 9px',
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+                border:
+                  providerQuota.provider === 'deepseek' &&
+                  (providerQuota.isAvailable === false || parseFloat(String(providerQuota.balance ?? '1')) <= 0)
+                    ? '1px solid rgba(239, 68, 68, 0.6)'
+                    : '1px solid var(--border)',
+                background:
+                  providerQuota.provider === 'deepseek' &&
+                  (providerQuota.isAvailable === false || parseFloat(String(providerQuota.balance ?? '1')) <= 0)
+                    ? 'rgba(239, 68, 68, 0.14)'
+                    : 'var(--surface-muted)',
+                color:
+                  providerQuota.provider === 'deepseek' &&
+                  (providerQuota.isAvailable === false || parseFloat(String(providerQuota.balance ?? '1')) <= 0)
+                    ? '#ef4444'
+                    : 'var(--foreground-muted)',
+              }}
+            >
+              {providerQuota.provider === 'deepseek' && providerQuota.balance !== undefined
+                ? `DeepSeek: ${String(providerQuota.currency || '').toUpperCase() === 'USD' ? '$' : ''}${providerQuota.balance} ${providerQuota.currency || 'USD'}`
+                : `AI: ${providerQuota.provider.toUpperCase()}`}
             </button>
           )}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>

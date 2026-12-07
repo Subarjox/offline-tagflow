@@ -20,13 +20,100 @@ interface AgyStatusResponse {
 
 type Tuning = Record<string, Record<string, unknown>>;
 
+type AiProviderId = 'agy_headless' | 'deepseek' | 'gemini' | 'openai' | 'anthropic';
+
 interface SettingsResponse {
   ai_provider: string;
   gemini_model: string;
+  deepseek_model?: string;
+  openai_model?: string;
+  openai_base_url?: string;
+  anthropic_model?: string;
+  has_gemini_key?: boolean;
+  has_deepseek_key?: boolean;
+  has_openai_key?: boolean;
+  has_anthropic_key?: boolean;
   effort?: 'low' | 'medium' | 'high' | 'xhigh';
   tuning?: Tuning;
   tuning_overrides?: Tuning;
 }
+
+interface ProviderMeta {
+  id: AiProviderId;
+  title: string;
+  badge: string;
+  subtitle: string;
+  keyLabel: string;
+  keyPlaceholder: string;
+  modelLabel: string;
+  presetModels: string[];
+  defaultModel: string;
+  warning?: string;
+}
+
+const PROVIDER_CARDS: readonly ProviderMeta[] = [
+  {
+    id: 'agy_headless',
+    title: 'Antigravity CLI (OAuth)',
+    badge: 'Gratis / OAuth',
+    subtitle: 'Via Google OAuth CLI lokal tanpa API key',
+    keyLabel: '',
+    keyPlaceholder: '',
+    modelLabel: 'Model Antigravity',
+    presetModels: [],
+    defaultModel: '',
+  },
+  {
+    id: 'deepseek',
+    title: 'DeepSeek API Key',
+    badge: 'API Key',
+    subtitle: 'Endpoint api.deepseek.com (wajib model Vision)',
+    keyLabel: 'DeepSeek API Key',
+    keyPlaceholder: 'sk-...',
+    modelLabel: 'Model DeepSeek (Vision)',
+    presetModels: ['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner'],
+    defaultModel: 'deepseek-flash',
+    warning:
+      'PENTING: deepseek-chat & deepseek-reasoner hanya menerima teks (akan ditolak HTTP 400 saat mengirim gambar P&ID/Legend). Gunakan model multimodal/vision seperti deepseek-flash dan cek via tombol Tes Koneksi & Vision.',
+  },
+  {
+    id: 'gemini',
+    title: 'Gemini API Key',
+    badge: 'API Key',
+    subtitle: 'Google AI Studio REST Vision API langsung',
+    keyLabel: 'Gemini API Key',
+    keyPlaceholder: 'AIza...',
+    modelLabel: 'Model Gemini (Vision)',
+    presetModels: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    defaultModel: 'gemini-2.5-flash',
+  },
+  {
+    id: 'openai',
+    title: 'OpenAI-Compatible',
+    badge: 'API Key / Custom',
+    subtitle: 'OpenAI, OpenRouter, LiteLLM, Ollama/vLLM lokal',
+    keyLabel: 'API Key OpenAI-Compatible',
+    keyPlaceholder: 'sk-... atau key OpenRouter / local',
+    modelLabel: 'Nama Model Vision',
+    presetModels: ['gpt-4o', 'gpt-4.1', 'gpt-4o-mini'],
+    defaultModel: 'gpt-4o',
+  },
+  {
+    id: 'anthropic',
+    title: 'Anthropic Claude',
+    badge: 'API Key',
+    subtitle: 'Claude Messages API dengan input gambar',
+    keyLabel: 'Anthropic API Key',
+    keyPlaceholder: 'sk-ant-...',
+    modelLabel: 'Model Claude (Vision)',
+    presetModels: [
+      'claude-sonnet-4-20250514',
+      'claude-3-7-sonnet-20250219',
+      'claude-3-5-haiku-20241022',
+    ],
+    defaultModel: 'claude-sonnet-4-20250514',
+  },
+];
 
 const cardStyle: React.CSSProperties = {
   background: 'var(--surface)',
@@ -163,11 +250,47 @@ export default function SettingsPage() {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
+  const [aiProvider, setAiProvider] = useState<AiProviderId>('agy_headless');
   const [agyStatus, setAgyStatus] = useState<AgyStatusResponse | null>(null);
   const [checkingAgy, setCheckingAgy] = useState(false);
 
   const [selectedModel, setSelectedModel] = useState('');
   const [staleModelNotice, setStaleModelNotice] = useState('');
+
+  // API Key provider state (isolated per provider; empty string keeps existing stored key untouched)
+  const [apiKeys, setApiKeys] = useState<Record<'deepseek' | 'gemini' | 'openai' | 'anthropic', string>>({
+    deepseek: '',
+    gemini: '',
+    openai: '',
+    anthropic: '',
+  });
+  const [clearKeyFlags, setClearKeyFlags] = useState<Record<'deepseek' | 'gemini' | 'openai' | 'anthropic', boolean>>({
+    deepseek: false,
+    gemini: false,
+    openai: false,
+    anthropic: false,
+  });
+  const [hasSavedKey, setHasSavedKey] = useState<Record<'deepseek' | 'gemini' | 'openai' | 'anthropic', boolean>>({
+    deepseek: false,
+    gemini: false,
+    openai: false,
+    anthropic: false,
+  });
+  const [apiModels, setApiModels] = useState<Record<'deepseek' | 'gemini' | 'openai' | 'anthropic', string>>({
+    deepseek: 'deepseek-flash',
+    gemini: 'gemini-2.5-flash',
+    openai: 'gpt-4o',
+    anthropic: 'claude-sonnet-4-20250514',
+  });
+  const [openaiBaseUrl, setOpenaiBaseUrl] = useState('');
+  const [showKeyText, setShowKeyText] = useState(false);
+  const [testingVision, setTestingVision] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    availableModels?: string[];
+  } | null>(null);
+  const [deepseekBalance, setDeepseekBalance] = useState<string | null>(null);
 
   const [tuning, setTuning] = useState<Tuning | null>(null);
 
@@ -209,6 +332,26 @@ export default function SettingsPage() {
           const res = await fetch('/api/settings');
           if (res.ok) {
             const data = await res.json() as SettingsResponse;
+            const loadedProvider = (
+              ['agy_headless', 'deepseek', 'gemini', 'openai', 'anthropic'].includes(data.ai_provider)
+                ? data.ai_provider
+                : 'agy_headless'
+            ) as AiProviderId;
+            setAiProvider(loadedProvider);
+            setHasSavedKey({
+              deepseek: Boolean(data.has_deepseek_key),
+              gemini: Boolean(data.has_gemini_key),
+              openai: Boolean(data.has_openai_key),
+              anthropic: Boolean(data.has_anthropic_key),
+            });
+            setApiModels({
+              deepseek: data.deepseek_model || 'deepseek-flash',
+              gemini: loadedProvider === 'gemini' && data.gemini_model ? data.gemini_model : 'gemini-2.5-flash',
+              openai: data.openai_model || 'gpt-4o',
+              anthropic: data.anthropic_model || 'claude-sonnet-4-20250514',
+            });
+            setOpenaiBaseUrl(data.openai_base_url || '');
+
             const availableModels = statusData?.models ?? [];
             if (availableModels.length > 0) {
               if (data.gemini_model && availableModels.some(m => m.id === data.gemini_model)) {
@@ -217,7 +360,7 @@ export default function SettingsPage() {
               } else {
                 const picked = pickPreferredModel(availableModels, statusData?.selectedModel);
                 setSelectedModel(picked);
-                if (data.gemini_model) {
+                if (data.gemini_model && loadedProvider === 'agy_headless') {
                   setStaleModelNotice(
                     `Model tersimpan "${data.gemini_model}" tidak tersedia di akun OAuth ini; diarahkan ke "${picked}". Klik Simpan untuk mengunci pilihan.`,
                   );
@@ -228,6 +371,10 @@ export default function SettingsPage() {
             }
             if (data.tuning) {
               setTuning(data.tuning);
+            }
+
+            if (loadedProvider === 'deepseek' && data.has_deepseek_key) {
+              void refreshDeepSeekBalance();
             }
           }
         } catch {
@@ -241,6 +388,18 @@ export default function SettingsPage() {
     };
     load();
   }, []);
+
+  const refreshDeepSeekBalance = async () => {
+    try {
+      const r = await fetch('/api/quota?force=true');
+      if (!r.ok) return;
+      const q = await r.json();
+      if (q?.data?.balance !== undefined) {
+        const cur = String(q.data.currency || 'USD').toUpperCase();
+        setDeepseekBalance(`${cur === 'USD' ? '$' : ''}${q.data.balance} ${cur}`);
+      }
+    } catch {}
+  };
 
   const setTuningValue = (path: string[], value: unknown) => {
     setTuning(prev => {
@@ -260,6 +419,50 @@ export default function SettingsPage() {
     });
   };
 
+  const handleTestVision = async () => {
+    if (aiProvider === 'agy_headless') return;
+    setTestingVision(true);
+    setTestResult(null);
+    try {
+      const apiKeyInput = apiKeys[aiProvider].trim();
+      const res = await fetch('/api/settings/test-provider', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: aiProvider,
+          apiKey: apiKeyInput || undefined,
+          model: apiModels[aiProvider],
+          baseUrl: aiProvider === 'openai' ? openaiBaseUrl : undefined,
+        }),
+      });
+      const data = await res.json() as {
+        ok: boolean;
+        model?: string;
+        latencyMs?: number;
+        error?: string;
+        availableModels?: string[];
+      };
+      if (data.ok) {
+        const msg = `Koneksi & Vision OK (${data.model}, ${data.latencyMs ?? 0}ms)`;
+        setTestResult({ ok: true, message: msg, availableModels: data.availableModels });
+        toast.success(msg);
+        if (aiProvider === 'deepseek') {
+          void refreshDeepSeekBalance();
+        }
+      } else {
+        const msg = data.error || 'Tes koneksi & vision gagal.';
+        setTestResult({ ok: false, message: msg, availableModels: data.availableModels });
+        toast.error(msg, 7000);
+      }
+    } catch {
+      const msg = 'Gagal menghubungi server untuk tes koneksi.';
+      setTestResult({ ok: false, message: msg });
+      toast.error(msg);
+    } finally {
+      setTestingVision(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -267,22 +470,65 @@ export default function SettingsPage() {
     setSuccess('');
 
     try {
+      const bodyPayload: Record<string, unknown> = {
+        ai_provider: aiProvider,
+        tuning: tuning ?? undefined,
+      };
+
+      if (aiProvider === 'agy_headless') {
+        bodyPayload.gemini_model = selectedModel;
+      } else {
+        if (aiProvider === 'gemini') bodyPayload.gemini_model = apiModels.gemini;
+        if (aiProvider === 'deepseek') bodyPayload.deepseek_model = apiModels.deepseek;
+        if (aiProvider === 'openai') {
+          bodyPayload.openai_model = apiModels.openai;
+          bodyPayload.openai_base_url = openaiBaseUrl;
+        }
+        if (aiProvider === 'anthropic') bodyPayload.anthropic_model = apiModels.anthropic;
+      }
+
+      const keyFieldMap: Record<'deepseek' | 'gemini' | 'openai' | 'anthropic', string> = {
+        deepseek: 'deepseek_api_key',
+        gemini: 'gemini_api_key',
+        openai: 'openai_api_key',
+        anthropic: 'anthropic_api_key',
+      };
+      for (const p of ['deepseek', 'gemini', 'openai', 'anthropic'] as const) {
+        if (clearKeyFlags[p]) {
+          bodyPayload[keyFieldMap[p]] = null;
+        } else if (apiKeys[p].trim()) {
+          bodyPayload[keyFieldMap[p]] = apiKeys[p].trim();
+        }
+      }
+
       const res = await fetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ai_provider: 'agy_headless',
-          gemini_model: selectedModel,
-          tuning: tuning ?? undefined,
-        }),
+        body: JSON.stringify(bodyPayload),
       });
 
-      const payload = await res.json().catch(() => ({})) as { error?: string };
+      const payload = await res.json().catch(() => ({})) as SettingsResponse & { error?: string };
       if (!res.ok) {
         throw new Error(payload.error || 'Gagal menyimpan pengaturan');
       }
 
-      const msg = `Pengaturan berhasil disimpan. Model "${selectedModel || 'CLI Default'}" aktif.`;
+      setHasSavedKey({
+        deepseek: Boolean(payload.has_deepseek_key),
+        gemini: Boolean(payload.has_gemini_key),
+        openai: Boolean(payload.has_openai_key),
+        anthropic: Boolean(payload.has_anthropic_key),
+      });
+      setApiKeys({ deepseek: '', gemini: '', openai: '', anthropic: '' });
+      setClearKeyFlags({ deepseek: false, gemini: false, openai: false, anthropic: false });
+      if (aiProvider === 'deepseek' && payload.has_deepseek_key) {
+        void refreshDeepSeekBalance();
+      }
+
+      const activeLabel =
+        aiProvider === 'agy_headless'
+          ? `Antigravity OAuth ("${selectedModel || 'CLI Default'}")`
+          : `${PROVIDER_CARDS.find(c => c.id === aiProvider)?.title} ("${apiModels[aiProvider]}")`;
+      const msg = `Pengaturan berhasil disimpan. Engine aktif: ${activeLabel}.`;
       setStaleModelNotice('');
       setSuccess(msg);
       toast.success(msg);
@@ -343,7 +589,67 @@ export default function SettingsPage() {
       )}
 
       <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-        {/* Antigravity CLI OAuth Card */}
+        {/* Engine Selector */}
+        <div style={cardStyle}>
+          <div style={{ marginBottom: '14px' }}>
+            <h2 style={{ fontSize: '18px', fontWeight: 'bold', color: 'var(--foreground)' }}>
+              Pilih Engine AI Aktif
+            </h2>
+            <p style={{ fontSize: '13px', color: 'var(--foreground-muted)', marginTop: '4px' }}>
+              Pilih apakah deteksi P&amp;ID &amp; Legend memakai Antigravity CLI (OAuth) atau API Key HTTP langsung. Mengubah ke API Key tidak mengubah konfigurasi AGY.
+            </p>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))', gap: '10px' }}>
+            {PROVIDER_CARDS.map((card) => {
+              const selected = aiProvider === card.id;
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => {
+                    setAiProvider(card.id);
+                    setTestResult(null);
+                  }}
+                  style={{
+                    textAlign: 'left',
+                    padding: '12px',
+                    borderRadius: '12px',
+                    border: selected ? '2px solid var(--primary)' : '1px solid var(--border)',
+                    background: selected ? 'rgba(59, 130, 246, 0.08)' : 'var(--surface-2)',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '4px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                    <span style={{ fontSize: '13px', fontWeight: 700, color: 'var(--foreground)' }}>
+                      {card.title}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '10px',
+                        fontWeight: 600,
+                        padding: '2px 6px',
+                        borderRadius: '999px',
+                        background: selected ? 'var(--primary)' : 'var(--surface)',
+                        color: selected ? '#fff' : 'var(--foreground-muted)',
+                      }}
+                    >
+                      {card.badge}
+                    </span>
+                  </div>
+                  <span style={{ fontSize: '11px', color: 'var(--foreground-muted)', lineHeight: 1.35 }}>
+                    {card.subtitle}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Antigravity CLI OAuth Card (Shown when agy_headless is active) */}
+        {aiProvider === 'agy_headless' ? (
         <div style={cardStyle}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px' }}>
             <div>
@@ -471,6 +777,201 @@ export default function SettingsPage() {
             </div>
           )}
         </div>
+        ) : (
+        (() => {
+          const activeCard = PROVIDER_CARDS.find((c) => c.id === aiProvider)!;
+          const pKey = aiProvider as 'deepseek' | 'gemini' | 'openai' | 'anthropic';
+          const keySaved = hasSavedKey[pKey] && !clearKeyFlags[pKey];
+          const modelSuggestions = Array.from(
+            new Set([
+              ...activeCard.presetModels,
+              ...(testResult?.availableModels || []),
+              apiModels[pKey],
+            ].filter(Boolean)),
+          );
+          const isTextOnlyDeepSeek =
+            aiProvider === 'deepseek' &&
+            /^(deepseek-chat|deepseek-reasoner)$/i.test(apiModels.deepseek.trim());
+
+          return (
+            <div style={cardStyle}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '18px', gap: '12px', flexWrap: 'wrap' }}>
+                <div>
+                  <h2 style={{ fontSize: '18px', fontWeight: 'bold', color: 'var(--foreground)' }}>
+                    {activeCard.title}
+                  </h2>
+                  <p style={{ fontSize: '13px', color: 'var(--foreground-muted)', marginTop: '4px' }}>
+                    {activeCard.subtitle}
+                  </p>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  {aiProvider === 'deepseek' && deepseekBalance && (
+                    <span style={{
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      padding: '4px 10px',
+                      borderRadius: '20px',
+                      background: 'var(--surface-2)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--foreground)',
+                    }}>
+                      Saldo: {deepseekBalance}
+                    </span>
+                  )}
+                  <span style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    background: keySaved ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)',
+                    color: keySaved ? '#10b981' : '#f59e0b',
+                    border: `1px solid ${keySaved ? '#10b981' : '#f59e0b'}`,
+                    borderRadius: '20px',
+                    padding: '4px 12px',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                  }}>
+                    {keySaved ? '● API Key Tersimpan' : clearKeyFlags[pKey] ? '○ Akan Dihapus Saat Simpan' : '▲ Belum Ada API Key'}
+                  </span>
+                </div>
+              </div>
+
+              {activeCard.warning && (
+                <div style={{
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: isTextOnlyDeepSeek ? 'rgba(239, 68, 68, 0.1)' : 'rgba(245, 158, 11, 0.1)',
+                  border: `1px solid ${isTextOnlyDeepSeek ? '#ef4444' : '#f59e0b'}`,
+                  color: isTextOnlyDeepSeek ? '#ef4444' : 'var(--foreground)',
+                  fontSize: '12px',
+                  lineHeight: 1.5,
+                  marginBottom: '16px',
+                }}>
+                  {activeCard.warning}
+                </div>
+              )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
+                <div>
+                  <label style={labelStyle}>{activeCard.keyLabel}</label>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <input
+                      type={showKeyText ? 'text' : 'password'}
+                      style={inputStyle}
+                      value={apiKeys[pKey]}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setApiKeys((prev) => ({ ...prev, [pKey]: val }));
+                        setClearKeyFlags((prev) => ({ ...prev, [pKey]: false }));
+                      }}
+                      placeholder={
+                        keySaved
+                          ? '•••••••• (kosongkan jika tetap pakai key tersimpan)'
+                          : activeCard.keyPlaceholder
+                      }
+                      autoComplete="off"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowKeyText((v) => !v)}
+                      style={{ ...buttonStyle, height: '42px', padding: '0 12px', flexShrink: 0 }}
+                    >
+                      {showKeyText ? 'Tutup' : 'Lihat'}
+                    </button>
+                    {keySaved && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setApiKeys((prev) => ({ ...prev, [pKey]: '' }));
+                          setClearKeyFlags((prev) => ({ ...prev, [pKey]: true }));
+                        }}
+                        style={{ ...buttonStyle, height: '42px', padding: '0 10px', flexShrink: 0, color: '#ef4444' }}
+                        title="Hapus API Key tersimpan saat klik Simpan"
+                      >
+                        Hapus
+                      </button>
+                    )}
+                  </div>
+                  <p style={hintStyle}>
+                    Disimpan terpusat di PostgreSQL server lokal, terpisah dari sesi OAuth Antigravity.
+                  </p>
+                </div>
+
+                <div>
+                  <label style={labelStyle}>{activeCard.modelLabel}</label>
+                  <input
+                    type="text"
+                    list={`models-list-${pKey}`}
+                    style={inputStyle}
+                    value={apiModels[pKey]}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setApiModels((prev) => ({ ...prev, [pKey]: val }));
+                    }}
+                    placeholder={activeCard.defaultModel}
+                  />
+                  <datalist id={`models-list-${pKey}`}>
+                    {modelSuggestions.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
+                    {activeCard.presetModels.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setApiModels((prev) => ({ ...prev, [pKey]: preset }))}
+                        style={{
+                          fontSize: '11px',
+                          padding: '2px 8px',
+                          borderRadius: '999px',
+                          border: apiModels[pKey] === preset ? '1px solid var(--primary)' : '1px solid var(--border)',
+                          background: apiModels[pKey] === preset ? 'rgba(59, 130, 246, 0.12)' : 'var(--surface-2)',
+                          color: 'var(--foreground)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {aiProvider === 'openai' && (
+                <div style={{ marginBottom: '16px' }}>
+                  <label style={labelStyle}>Custom Base URL (Opsional)</label>
+                  <input
+                    type="url"
+                    style={inputStyle}
+                    value={openaiBaseUrl}
+                    onChange={(e) => setOpenaiBaseUrl(e.target.value)}
+                    placeholder="https://api.openai.com/v1 (kosongkan untuk default OpenAI)"
+                  />
+                  <p style={hintStyle}>
+                    Contoh: <code>https://openrouter.ai/api/v1</code>, LiteLLM, atau server lokal seperti <code>http://localhost:11434/v1</code> (Ollama Vision).
+                  </p>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+                <div style={{ fontSize: '12px', color: testResult ? (testResult.ok ? '#10b981' : '#ef4444') : 'var(--foreground-muted)' }}>
+                  {testResult
+                    ? `${testResult.ok ? '✓' : '✕'} ${testResult.message}`
+                    : 'Klik Tes Koneksi & Vision untuk memastikan key valid dan model mendukung input gambar sebelum scan P&ID.'}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleTestVision}
+                  disabled={testingVision}
+                  style={buttonStyle}
+                >
+                  {testingVision ? 'Menguji Vision API...' : '⚡ Tes Koneksi & Vision'}
+                </button>
+              </div>
+            </div>
+          );
+        })()
+        )}
 
         {/* Tuning & Quality Parameters */}
         <div style={cardStyle}>

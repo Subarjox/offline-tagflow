@@ -13,6 +13,7 @@ import {
   bindDetectionToLegend,
   normalizeAssetTag,
 } from '@/lib/legend-binding';
+import { formatPdfBboxPx, getDocumentPdfPageSizes } from '@/lib/pdf-coordinates';
 
 const UPSERT_MDO_SQL = `
   INSERT INTO detection_mdo_records
@@ -366,26 +367,34 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     }
   }
 
-  // 3. Query all synced MDO records
-  const rows = await db.query(
-    `SELECT m.id, m.detection_id, m.document_id, m.location_prefix,
-            m.tag_no_proposed, m.equipment_type_short, m.equipment_name, m.size,
-            m.from_value, m.to_value, m.of_value, m.at_value, m.description,
-            m.approval_status, m.approved_at, m.approved_by, m.rejection_reason,
-            d.asset_tag, d.asset_type, d.confidence, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h, d.pid_page,
-            m.created_at, m.updated_at
-     FROM detection_mdo_records m
-     JOIN detections d ON d.id = m.detection_id
-     WHERE m.document_id=$1
-       AND (d.review_status = 'APPROVED' OR d.detection_status IN ('CONFIRMED', 'MANUAL'))
-       AND d.detection_status != 'REJECTED'
-       AND d.review_status != 'REJECTED'
-     ORDER BY m.created_at, m.id`,
-    [documentId],
-  );
+  // 3. Query all synced MDO records + resolve PDF 1x coordinates
+  const [rows, { isPdf, pageSizes }] = await Promise.all([
+    db.query(
+      `SELECT m.id, m.detection_id, m.document_id, m.location_prefix,
+              m.tag_no_proposed, m.equipment_type_short, m.equipment_name, m.size,
+              m.from_value, m.to_value, m.of_value, m.at_value, m.description,
+              m.approval_status, m.approved_at, m.approved_by, m.rejection_reason,
+              d.asset_tag, d.asset_type, d.confidence, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h, d.pid_page,
+              m.created_at, m.updated_at
+       FROM detection_mdo_records m
+       JOIN detections d ON d.id = m.detection_id
+       WHERE m.document_id=$1
+         AND (d.review_status = 'APPROVED' OR d.detection_status IN ('CONFIRMED', 'MANUAL'))
+         AND d.detection_status != 'REJECTED'
+         AND d.review_status != 'REJECTED'
+       ORDER BY m.created_at, m.id`,
+      [documentId],
+    ),
+    getDocumentPdfPageSizes(documentId),
+  ]);
+
+  const records = rows.rows.map((row) => ({
+    ...row,
+    pdf_coordinates_px: formatPdfBboxPx(row, pageSizes, isPdf),
+  }));
 
   return NextResponse.json(
-    { records: rows.rows },
+    { records },
     {
       headers: {
         'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',

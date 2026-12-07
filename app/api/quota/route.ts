@@ -1,7 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool } from '@/lib/db';
 import { getTuning } from '@/lib/tuning';
+import { getAiConfig, getActiveApiKey } from '@/lib/ai-config';
 import { getAgyUsage } from '@/lib/antigravity-headless-client';
+
+interface DeepSeekBalanceInfo {
+  currency?: string;
+  total_balance?: string;
+  granted_balance?: string;
+  topped_up_balance?: string;
+}
 
 async function getDeepSeekQuota(apiKey: string) {
   const { deepseekBaseUrl, listTimeoutMs } = (await getTuning()).model;
@@ -11,27 +19,38 @@ async function getDeepSeekQuota(apiKey: string) {
       signal: AbortSignal.timeout(listTimeoutMs),
     });
     if (res.ok) {
-      const balData = await res.json() as any;
+      const balData = (await res.json()) as {
+        is_available?: boolean;
+        balance_infos?: DeepSeekBalanceInfo[];
+      };
       if (balData && balData.is_available !== undefined) {
-        const info = balData.balance_infos?.[0];
+        const infos = Array.isArray(balData.balance_infos) ? balData.balance_infos : [];
+        const usdInfo = infos.find((b) => String(b.currency).toUpperCase() === 'USD');
+        const activeInfo =
+          infos.find((b) => parseFloat(String(b.total_balance || '0')) > 0) ||
+          usdInfo ||
+          infos[0];
+
         return {
-          balance: info?.total_balance || '0.00',
-          granted: info?.granted_balance || '0.00',
-          toppedUp: info?.topped_up_balance || '0.00',
-          currency: info?.currency || 'CNY'
+          balance: activeInfo?.total_balance || '0.00',
+          granted: activeInfo?.granted_balance || '0.00',
+          toppedUp: activeInfo?.topped_up_balance || '0.00',
+          currency: activeInfo?.currency || 'USD',
+          usdBalance: usdInfo?.total_balance ?? null,
+          isAvailable: Boolean(balData.is_available),
+          balances: infos,
         };
       }
     }
-  } catch(e) {}
+  } catch {}
   return null;
 }
 
 export async function GET(req: NextRequest) {
   try {
     const force = req.nextUrl.searchParams.get('force') === 'true';
-    const result = await pool.query('SELECT ai_provider, gemini_api_key, deepseek_api_key FROM settings WHERE id = 1');
-    const row = result.rows[0];
-    const provider = row?.ai_provider || 'agy_headless';
+    const aiCfg = await getAiConfig({ force });
+    const provider = aiCfg.provider;
 
     let data: Record<string, unknown> | null = null;
     let message = `Active provider: ${provider}.`;
@@ -40,11 +59,30 @@ export async function GET(req: NextRequest) {
       const agyUsage = await getAgyUsage(force);
       data = { agyUsage };
       message = agyUsage.fullScanBlockedMessage || agyUsage.warningMessage || '';
-    } else if (provider === 'deepseek' && row?.deepseek_api_key) {
-      data = await getDeepSeekQuota(row.deepseek_api_key);
-      message = data ? '' : 'Could not fetch DeepSeek balance.';
+    } else if (provider === 'deepseek' && aiCfg.deepseekKey) {
+      const ds = await getDeepSeekQuota(aiCfg.deepseekKey);
+      data = ds;
+      if (!ds) {
+        message = 'Tidak dapat mengambil saldo DeepSeek.';
+      } else if (!ds.isAvailable || parseFloat(String(ds.balance || '0')) <= 0) {
+        message = `Saldo DeepSeek habis (${ds.balance} ${ds.currency}). Top up dulu sebelum scan P&ID.`;
+      } else {
+        message = '';
+      }
     } else if (provider === 'gemini') {
-      message = 'Gemini quota must be tracked per-API-key via the Google Cloud Console.';
+      message = aiCfg.geminiKey
+        ? 'Gemini API Key aktif (kuota dipantau lewat Google AI Studio / Cloud Console).'
+        : 'Gemini API Key belum diisi di Settings.';
+    } else if (provider === 'openai') {
+      message = aiCfg.openaiKey
+        ? 'OpenAI-Compatible API Key aktif.'
+        : 'OpenAI-Compatible API Key belum diisi di Settings.';
+    } else if (provider === 'anthropic') {
+      message = aiCfg.anthropicKey
+        ? 'Anthropic API Key aktif.'
+        : 'Anthropic API Key belum diisi di Settings.';
+    } else if (!getActiveApiKey(aiCfg)) {
+      message = `API Key untuk ${provider} belum diisi di Settings.`;
     }
 
     return NextResponse.json({ provider, data, message });

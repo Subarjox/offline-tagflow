@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { v4 as uuidv4 } from 'uuid';
 import db from '@/lib/db';
 import { getCurrentUser, generateShareCode, isPrivileged } from '@/lib/auth';
+import { ensureProjectTagsSchema } from '@/lib/project-tags';
 
 export async function POST(
   request: NextRequest,
@@ -15,6 +16,7 @@ export async function POST(
 
   const client = await db.connect();
   try {
+    await ensureProjectTagsSchema();
     await client.query('BEGIN');
 
     // 1. Fetch source project
@@ -205,6 +207,14 @@ export async function POST(
         ]);
       }
     }
+
+    // Copy project tags (max 3)
+    await client.query(
+      `INSERT INTO project_tag_links (project_id, tag_id)
+       SELECT $1, tag_id FROM project_tag_links WHERE project_id = $2
+       ON CONFLICT DO NOTHING`,
+      [newProjectId, sourceProjectId]
+    );
 
     await client.query('COMMIT');
     return NextResponse.json({

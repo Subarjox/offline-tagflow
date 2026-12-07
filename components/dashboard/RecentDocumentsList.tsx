@@ -36,7 +36,7 @@ export default function RecentDocumentsList({ documents = [], loading = false }:
         title="Recent Documents"
         action={
           <Link
-            href="/documents"
+            href="/projects"
             style={{
               fontSize: 12,
               fontWeight: 600,
@@ -89,7 +89,7 @@ export default function RecentDocumentsList({ documents = [], loading = false }:
               <FileText size={20} />
             </div>
             <span>No documents uploaded yet.</span>
-            <Link href="/documents" style={{ color: 'var(--primary)', textDecoration: 'none', fontWeight: 600, fontSize: 12 }}>
+            <Link href="/projects" style={{ color: 'var(--primary)', textDecoration: 'none', fontWeight: 600, fontSize: 12 }}>
               + Upload your first P&ID
             </Link>
           </div>
@@ -102,7 +102,7 @@ export default function RecentDocumentsList({ documents = [], loading = false }:
             return (
               <Link
                 key={doc.id}
-                href={`/documents`}
+                href="/projects"
                 style={{
                   display: 'flex',
                   alignItems: 'center',

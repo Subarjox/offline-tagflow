@@ -1,7 +1,8 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, Suspense } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { UploadSimple, Lightning, Trash, CaretLeft, CaretRight, CheckCircle, FileText, FileCode } from '@phosphor-icons/react';
 import { Card, CardHeader, Button, Badge } from '@/components/ui';
 import { LoadingOverlay } from '@/components/LoadingOverlay';
@@ -40,13 +41,16 @@ function StatusIndicator({ status }: { status: string }) {
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
-export default function DocumentsPage() {
+function DocumentsContent() {
+  const searchParams = useSearchParams();
+  const scopedProjectId = searchParams.get('project_id') || '';
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [documents, setDocuments] = useState<Document[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Upload state
-  const [selectedProjectId, setSelectedProjectId] = useState('');
+  const [selectedProjectId, setSelectedProjectId] = useState(scopedProjectId);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
@@ -61,23 +65,40 @@ export default function DocumentsPage() {
   const [docPageSize, setDocPageSize] = useState(10);
 
   const fetchDocuments = useCallback(async () => {
-    const res = await fetch('/api/documents');
+    const url = scopedProjectId
+      ? `/api/documents?project_id=${encodeURIComponent(scopedProjectId)}`
+      : '/api/documents';
+    const res = await fetch(url);
     if (res.ok) {
       const data = await res.json();
-      setDocuments(data);
+      setDocuments(Array.isArray(data) ? data : []);
     }
-  }, []);
+  }, [scopedProjectId]);
 
   useEffect(() => {
+    if (scopedProjectId) {
+      setSelectedProjectId(scopedProjectId);
+    }
+    setDocPage(1);
+  }, [scopedProjectId]);
+
+  useEffect(() => {
+    setLoading(true);
+    const docsUrl = scopedProjectId
+      ? `/api/documents?project_id=${encodeURIComponent(scopedProjectId)}`
+      : '/api/documents';
     Promise.all([
       fetch('/api/projects').then(r => r.json()),
-      fetch('/api/documents').then(r => r.json()),
-    ]).then(([projs, docs]) => {
-      setProjects(projs);
-      setDocuments(docs);
-      setLoading(false);
-    });
-  }, []);
+      fetch(docsUrl).then(r => r.json()),
+    ])
+      .then(([projs, docs]) => {
+        setProjects(Array.isArray(projs) ? projs : []);
+        setDocuments(Array.isArray(docs) ? docs : []);
+      })
+      .finally(() => {
+        setLoading(false);
+      });
+  }, [scopedProjectId]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] ?? null;
@@ -111,7 +132,7 @@ export default function DocumentsPage() {
 
       setUploadProgress(100);
       setSelectedFile(null);
-      setSelectedProjectId('');
+      setSelectedProjectId(scopedProjectId || '');
       if (fileInputRef.current) fileInputRef.current.value = '';
       await fetchDocuments();
       toast.success('Dokumen berhasil diupload');
@@ -142,6 +163,7 @@ export default function DocumentsPage() {
   };
 
   const projectName = (id: string) => projects.find(p => p.id === id)?.name ?? id;
+  const scopedProjectName = scopedProjectId ? projectName(scopedProjectId) : '';
   const canUpload = !!selectedProjectId && !!selectedFile && !uploading;
 
   return (
@@ -154,9 +176,29 @@ export default function DocumentsPage() {
       <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '28px' }}>
       {/* Header */}
       <div>
-        <h1 style={{ fontSize: '28px', fontWeight: '600', color: 'var(--foreground)', margin: '0 0 8px' }}>Documents</h1>
+        <div style={{ marginBottom: 10 }}>
+          <Link
+            href="/projects"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 13,
+              fontWeight: 600,
+              color: 'var(--primary)',
+              textDecoration: 'none',
+            }}
+          >
+            <CaretLeft size={14} weight="bold" /> Kembali ke Projects
+          </Link>
+        </div>
+        <h1 style={{ fontSize: '28px', fontWeight: '600', color: 'var(--foreground)', margin: '0 0 8px' }}>
+          {scopedProjectId ? `Documents · ${scopedProjectName}` : 'Documents'}
+        </h1>
         <p style={{ fontSize: '14px', color: 'var(--foreground-muted)', margin: 0 }}>
-          Upload 1 lembar drawing P&amp;ID (PDF 1 halaman atau AutoCAD DXF) untuk menjalankan deteksi aset.
+          {scopedProjectId
+            ? `Upload dan kelola file PDF / DXF khusus untuk project "${scopedProjectName}".`
+            : 'Upload 1 lembar drawing P&ID (PDF 1 halaman atau AutoCAD DXF) untuk menjalankan deteksi aset.'}
         </p>
       </div>
 
@@ -173,7 +215,7 @@ export default function DocumentsPage() {
             <select
               value={selectedProjectId}
               onChange={e => setSelectedProjectId(e.target.value)}
-              disabled={uploading}
+              disabled={uploading || Boolean(scopedProjectId)}
               style={{
                 height: 44,
                 padding: '0 14px',
@@ -183,8 +225,8 @@ export default function DocumentsPage() {
                 color: 'var(--foreground)',
                 fontSize: '14px',
                 outline: 'none',
-                cursor: 'pointer',
-                opacity: uploading ? 0.5 : 1,
+                cursor: uploading || scopedProjectId ? 'not-allowed' : 'pointer',
+                opacity: uploading || scopedProjectId ? 0.7 : 1,
               }}
             >
               <option value="">Select a project…</option>
@@ -286,7 +328,10 @@ export default function DocumentsPage() {
       {/* Document table card */}
       <Card padding={0} style={{ overflow: 'hidden' }}>
         <div style={{ padding: '20px 24px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <CardHeader title="All Uploaded Documents" subtitle={`${documents.length} document${documents.length !== 1 ? 's' : ''} in repository`} />
+          <CardHeader
+            title={scopedProjectId ? `Project Documents · ${scopedProjectName}` : 'All Uploaded Documents'}
+            subtitle={`${documents.length} document${documents.length !== 1 ? 's' : ''} ${scopedProjectId ? 'in this project' : 'in repository'}`}
+          />
         </div>
 
         {loading ? (
@@ -343,9 +388,9 @@ export default function DocumentsPage() {
                             <span style={{ fontWeight: '600', color: 'var(--foreground)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'block', maxWidth: 320 }} title={doc.filename}>
                               {doc.filename}
                             </span>
-                            {isDxf && (
-                              <Badge tone="info" style={{ marginTop: 2 }}>DXF Vector</Badge>
-                            )}
+                            <Badge tone={isDxf ? 'info' : 'primary'} style={{ marginTop: 2 }}>
+                              {isDxf ? 'DXF Vector' : 'PDF'}
+                            </Badge>
                           </div>
                         </div>
                       </td>
@@ -456,5 +501,13 @@ export default function DocumentsPage() {
       </Card>
       </div>
     </>
+  );
+}
+
+export default function DocumentsPage() {
+  return (
+    <Suspense fallback={<div style={{ padding: 32, textAlign: 'center', color: 'var(--foreground-muted)' }}>Loading Documents…</div>}>
+      <DocumentsContent />
+    </Suspense>
   );
 }

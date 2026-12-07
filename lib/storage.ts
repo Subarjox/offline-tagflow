@@ -19,7 +19,7 @@
  *   4. No other file changes required — all callers use `saveFile` / `getFile` / `deleteFile`
  */
 
-import { writeFile, readFile, unlink, access } from 'fs/promises';
+import { writeFile, readFile, unlink, access, rename } from 'fs/promises';
 import { constants, existsSync, mkdirSync } from 'fs';
 import { join, isAbsolute, resolve, dirname } from 'path';
 
@@ -122,7 +122,14 @@ class LocalStorageProvider implements StorageProvider {
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true });
     }
-    await writeFile(/*turbopackIgnore: true*/ targetPath, buffer);
+    const tmpPath = `${targetPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    try {
+      await writeFile(/*turbopackIgnore: true*/ tmpPath, buffer);
+      await rename(/*turbopackIgnore: true*/ tmpPath, /*turbopackIgnore: true*/ targetPath);
+    } catch (err) {
+      await unlink(/*turbopackIgnore: true*/ tmpPath).catch(() => {});
+      throw err;
+    }
   }
 
   async get(filename: string): Promise<Buffer> {

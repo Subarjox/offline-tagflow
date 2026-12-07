@@ -160,17 +160,12 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ id
       );
     }
 
-    const { getAgyUsage } = await import('@/lib/antigravity-headless-client');
-    const agyUsage = await getAgyUsage(true);
-    if (agyUsage.available && agyUsage.isFullScanBlocked) {
-      return NextResponse.json(
-        {
-          error: agyUsage.fullScanBlockedMessage || 'Kuota Antigravity CLI <= 5%. Tunggu reset sebelum re-parse legend.',
-          quotaExceeded: true,
-          usage: agyUsage,
-        },
-        { status: 429 },
-      );
+    const { checkActiveProviderReadyForJob } = await import('@/lib/ai-providers');
+    const preflight = await checkActiveProviderReadyForJob({
+      actionLabel: 're-parse legend',
+    });
+    if (!preflight.ok) {
+      return NextResponse.json(preflight.body, { status: preflight.status });
     }
 
     const isStream =

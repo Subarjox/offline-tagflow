@@ -18,9 +18,14 @@ import { getFile, saveFile } from '@/lib/storage';
 import { renderPageToPng } from '@/lib/pdf-render';
 import { env } from '@/lib/env';
 import { getTuning } from '@/lib/tuning';
-import { getAiConfig } from '@/lib/ai-config';
+import { getAiConfig, getActiveApiKey, getActiveModelName } from '@/lib/ai-config';
 import {
-  runAntigravityHeadless,
+  runVisionTask,
+  isFatalVisionError,
+  VisionFatalError,
+  type RunVisionTaskResult,
+} from '@/lib/ai-providers';
+import {
   resolveValidAgyModel,
   AgyCancelledError,
   AgyFatalError,
@@ -342,6 +347,7 @@ export async function runAgyDetectionJob(
     else signal.addEventListener('abort', onParentAbort, { once: true });
   }
   const runnerSignal = jobAbortController.signal;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   console.log(`[agy-runner] Starting job ${jobId}...`);
 
   try {
@@ -349,28 +355,45 @@ export async function runAgyDetectionJob(
       throw new AgyCancelledError();
     }
 
-    // Pre-flight quota check: Full Scan blocked at <= 5%, Region Screenshot blocked at <= 2%
-    const preUsage = await getAgyUsage(true);
-    const isCustomModePre = (opts?.customRegions?.length ?? 0) > 0;
-    const preBlocked = isCustomModePre
-      ? preUsage.isExhausted || ((opts?.customRegions?.length ?? 0) > 2 && preUsage.isFullScanBlocked)
-      : preUsage.isFullScanBlocked;
-    if (preUsage.available && preBlocked) {
-      throw new AgyFatalError(
-        'QUOTA_EXCEEDED',
-        preUsage.fullScanBlockedMessage || preUsage.exhaustedMessage || 'Kuota Antigravity CLI tidak mencukupi untuk scan ini.',
+    await db.query('ALTER TABLE detection_jobs ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ').catch(() => {});
+
+    const aiCfg = await getAiConfig({ force: true });
+
+    // Pre-flight check: AGY CLI uses tiered quota guard (<= 5% Full Scan, <= 2% Region);
+    // HTTP API Key providers skip AGY quota and only verify an API key exists.
+    if (aiCfg.provider === 'agy_headless') {
+      const preUsage = await getAgyUsage(true);
+      const isCustomModePre = (opts?.customRegions?.length ?? 0) > 0;
+      const preBlocked = isCustomModePre
+        ? preUsage.isExhausted || ((opts?.customRegions?.length ?? 0) > 2 && preUsage.isFullScanBlocked)
+        : preUsage.isFullScanBlocked;
+      if (preUsage.available && preBlocked) {
+        throw new AgyFatalError(
+          'QUOTA_EXCEEDED',
+          preUsage.fullScanBlockedMessage || preUsage.exhaustedMessage || 'Kuota Antigravity CLI tidak mencukupi untuk scan ini.',
+        );
+      }
+    } else if (!getActiveApiKey(aiCfg)) {
+      throw new VisionFatalError(
+        'MISSING_API_KEY',
+        `API Key untuk provider "${aiCfg.provider}" belum dikonfigurasi di Settings.`,
       );
     }
 
-    // 1. Mark status PROCESSING (unless already cancelled)
+    // 1. Mark status PROCESSING (unless already cancelled) and start 30s heartbeat
     const startRes = await db.query(
-      "UPDATE detection_jobs SET status='PROCESSING', started_at=NOW(), progress_pct=5 WHERE id=$1 AND status <> 'CANCELLED' RETURNING id",
+      "UPDATE detection_jobs SET status='PROCESSING', started_at=NOW(), heartbeat_at=NOW(), progress_pct=5 WHERE id=$1 AND status <> 'CANCELLED' RETURNING id",
       [jobId],
     );
     if (startRes.rows.length === 0) {
       console.log(`[agy-runner] Job ${jobId} already cancelled before start.`);
       return;
     }
+
+    heartbeatTimer = setInterval(() => {
+      db.query("UPDATE detection_jobs SET heartbeat_at=NOW() WHERE id=$1 AND status='PROCESSING'", [jobId]).catch(() => {});
+    }, 30_000);
+    if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
 
     // 2. Fetch job & document context (zero hardcoded facility/site names)
     const jobRes = await db.query<{
@@ -409,12 +432,14 @@ export async function runAgyDetectionJob(
 
     // 4. Load runtime tuning, AI model/effort & legend symbols
     const tuning = await getTuning({ force: true });
-    const aiCfg = await getAiConfig({ force: true });
-    const activeModel = await resolveValidAgyModel(aiCfg.geminiModel);
+    const activeModel =
+      aiCfg.provider === 'agy_headless'
+        ? await resolveValidAgyModel(aiCfg.geminiModel)
+        : getActiveModelName(aiCfg);
     const activeEffort = aiCfg.effort || env.AGY_DETECTION_EFFORT;
     const regionConcurrency = Math.max(1, Math.min(6, Math.round(tuning.regions.concurrency || env.AGY_REGION_CONCURRENCY)));
     console.log(
-      `[agy-runner] Runtime config: model=${activeModel || 'cli-default'}, effort=${activeEffort}, regionConcurrency=${regionConcurrency}`,
+      `[agy-runner] Runtime config: provider=${aiCfg.provider}, model=${activeModel || 'cli-default'}, effort=${activeEffort}, regionConcurrency=${regionConcurrency}`,
     );
 
     const legendIds: string[] = Array.from(
@@ -525,7 +550,7 @@ export async function runAgyDetectionJob(
       let nonEmptyRegions = 0;
       let failedRegions = 0;
       let lastRegionError = '';
-      let fatalRegionError: AgyFatalError | null = null;
+      let fatalRegionError: AgyFatalError | VisionFatalError | null = null;
 
       const regionTasks = regions.map((region, rIdx) =>
         regionQueue.add(async () => {
@@ -556,10 +581,7 @@ export async function runAgyDetectionJob(
 
           const existingRegionContext = buildExistingRegionPromptBlock(existingPageDetections, region);
 
-          const prompt = `Use your read_file tool to inspect the P&ID crop image:
-"${regionImageDiskPath.replace(/\\/g, '/')}"${visualSheetHint}
-
-Analyze region (${region.label}) of "${filename}" (Page ${page}). Extract EVERY real physical asset below (ignore random drafting lines/border grid ticks):
+          const regionTaskCore = `Analyze region (${region.label}) of "${filename}" (Page ${page}). Extract EVERY real physical asset below (ignore random drafting lines/border grid ticks):
 1. Tagged Major Process Equipment (Compressors, Vessels, Scrubbers, Separators, Tanks, Exchangers, Pumps) — always extract even if absent from the legend!
 2. Tagged Valves & Instruments (control/safety valves, gauges/transmitters/switches/orifices).
 3. Untagged Manual Valves & Inline Fittings (asset_tag: null). Inspect valve center marks closely before labeling!
@@ -571,41 +593,68 @@ Fields per item (bbox in local 0-1000 space of THIS crop):
 - asset_type: ${typeGuidance}
 - legend_symbol_id: Short code (e.g. "L1") from LEGEND INDEX above, or null.
 - equipment_class: ${classGuidance}.
-- size, description, from_ref, to_ref, of_or_at_ref, bbox: {x,y,width,height}, confidence (0.70-0.99).
+- size, description, from_ref, to_ref, of_or_at_ref, bbox: {x,y,width,height}, confidence (0.70-0.99).`;
+
+          const regionSchema = `{"region_index":${rIdx},"detections":[{"asset_tag":null,"asset_type":"Symbol Name","legend_symbol_id":"L1","equipment_class":"Piping Component","size":null,"description":"Concise title","from_ref":null,"to_ref":null,"of_or_at_ref":null,"bbox":{"x":100,"y":200,"width":25,"height":20},"confidence":0.95}]}`;
+
+          const agyPrompt = `Use your read_file tool to inspect the P&ID crop image:
+"${regionImageDiskPath.replace(/\\/g, '/')}"${visualSheetHint}
+
+${regionTaskCore}
 
 Write compact single-line JSON (no indentation) via write_file directly to:
 "${normalizedJsonPath}"
 
 Schema:
-{"region_index":${rIdx},"detections":[{"asset_tag":null,"asset_type":"Symbol Name","legend_symbol_id":"L1","equipment_class":"Piping Component","size":null,"description":"Concise title","from_ref":null,"to_ref":null,"of_or_at_ref":null,"bbox":{"x":100,"y":200,"width":25,"height":20},"confidence":0.95}]}
+${regionSchema}
 
 Then reply "REGION_SAVED".`;
 
-          let agyRes: Awaited<ReturnType<typeof runAntigravityHeadless>> | null = null;
+          const apiVisualNote = visualSheetPath
+            ? '\nImage 1 is the P&ID crop to inspect. Image 2 is the Reference Visual Legend Sheet for twin valve/fitting comparison.'
+            : '\nThe attached image is the P&ID crop to inspect.';
+
+          const apiPrompt = `Inspect the attached P&ID crop image.${apiVisualNote}
+
+${regionTaskCore}
+
+Return ONLY compact valid JSON matching this schema (no markdown fences):
+${regionSchema}`;
+
+          const regionImagePaths = visualSheetPath
+            ? [regionImageDiskPath, visualSheetPath]
+            : [regionImageDiskPath];
+
+          let agyRes: RunVisionTaskResult | null = null;
           let rawItems: RawDetectedItem[] = [];
           let regionSucceeded = false;
 
           for (let attempt = 1; attempt <= 2; attempt++) {
             if (runnerSignal.aborted || fatalRegionError) return;
             try {
-              agyRes = await runAntigravityHeadless({
-                prompt,
+              agyRes = await runVisionTask({
+                agyPrompt,
+                apiPrompt,
+                imagePaths: regionImagePaths,
+                aiConfig: aiCfg,
                 model: activeModel,
                 effort: activeEffort,
                 timeoutMs: 360_000,
                 logLabel: `detection-p${page}-r${rIdx}`,
                 signal: runnerSignal,
               });
-              const diskRecovered = readValidDiskDetections(regionJsonDiskPath);
-              if (diskRecovered) {
-                rawItems = diskRecovered;
-                console.log(`[agy-runner] Loaded ${rawItems.length} items from disk: ${regionJsonName}`);
+              if (aiCfg.provider === 'agy_headless') {
+                const diskRecovered = readValidDiskDetections(regionJsonDiskPath);
+                if (diskRecovered) {
+                  rawItems = diskRecovered;
+                  console.log(`[agy-runner] Loaded ${rawItems.length} items from disk: ${regionJsonName}`);
+                }
               }
               regionSucceeded = true;
               break;
             } catch (regionErr) {
-              if (regionErr instanceof AgyFatalError) {
-                if (!fatalRegionError) fatalRegionError = regionErr;
+              if (isFatalVisionError(regionErr)) {
+                if (!fatalRegionError) fatalRegionError = regionErr as AgyFatalError | VisionFatalError;
                 jobAbortController.abort();
                 return;
               }
@@ -616,14 +665,16 @@ Then reply "REGION_SAVED".`;
                 return;
               }
               const errMsg = regionErr instanceof Error ? regionErr.message : String(regionErr);
-              const diskRecovered = readValidDiskDetections(regionJsonDiskPath);
-              if (diskRecovered) {
-                rawItems = diskRecovered;
-                regionSucceeded = true;
-                console.warn(
-                  `[agy-runner] Region ${rIdx} failed/timed out (${errMsg}), but recovered ${rawItems.length} valid items from disk: ${regionJsonName}`,
-                );
-                break;
+              if (aiCfg.provider === 'agy_headless') {
+                const diskRecovered = readValidDiskDetections(regionJsonDiskPath);
+                if (diskRecovered) {
+                  rawItems = diskRecovered;
+                  regionSucceeded = true;
+                  console.warn(
+                    `[agy-runner] Region ${rIdx} failed/timed out (${errMsg}), but recovered ${rawItems.length} valid items from disk: ${regionJsonName}`,
+                  );
+                  break;
+                }
               }
               lastRegionError = errMsg;
               if (attempt === 1 && !runnerSignal.aborted && !fatalRegionError) {
@@ -642,7 +693,10 @@ Then reply "REGION_SAVED".`;
           const overallProgress = Math.round(
             10 + ((page - 1) / totalPages) * 75 + (completedRegions / regions.length) * (75 / totalPages),
           );
-          await db.query("UPDATE detection_jobs SET progress_pct=$1 WHERE id=$2 AND status <> 'CANCELLED'", [overallProgress, jobId]);
+          await db.query(
+            "UPDATE detection_jobs SET progress_pct=$1, heartbeat_at=NOW() WHERE id=$2 AND status <> 'CANCELLED'",
+            [overallProgress, jobId],
+          );
 
           if (agyRes) {
             console.log(`[agy-runner] Region ${rIdx} completed in ${agyRes.durationSeconds.toFixed(1)}s (Status: ${agyRes.status})`);
@@ -651,9 +705,11 @@ Then reply "REGION_SAVED".`;
           if (!regionSucceeded) return;
 
           if (rawItems.length === 0 && agyRes?.parsedJson && typeof agyRes.parsedJson === 'object') {
-            const obj = agyRes.parsedJson as { detections?: RawDetectedItem[] };
+            const obj = agyRes.parsedJson as { detections?: RawDetectedItem[]; items?: RawDetectedItem[] };
             if (Array.isArray(obj.detections)) {
               rawItems = obj.detections;
+            } else if (Array.isArray(obj.items)) {
+              rawItems = obj.items;
             }
           }
 
@@ -823,90 +879,102 @@ Then reply "REGION_SAVED".`;
       });
       console.log(`[agy-runner] Page ${page}: After deduplication against ${existingDuplicateRows.length} existing rows -> ${uniqueCandidates.length} unique new assets (skipped ${pageCandidates.length - uniqueCandidates.length})`);
 
-      // Dual ingestion into detections + detection_mdo_records
-      for (const item of uniqueCandidates) {
-        const detectionId = uuidv4();
-        const atValue = item.ofOrAtRef || null;
+      // Dual ingestion into detections + detection_mdo_records inside an atomic per-page DB transaction
+      if (uniqueCandidates.length > 0) {
+        const txClient = await db.connect();
+        try {
+          await txClient.query('BEGIN');
+          for (const item of uniqueCandidates) {
+            const detectionId = uuidv4();
+            const atValue = item.ofOrAtRef || null;
 
-        await db.query(
-          `INSERT INTO detections (
-            id, job_id, document_id, document_page_id,
-            legend_id, legend_symbol_id,
-            asset_tag, asset_type, equipment_class, description, service,
-            size, fromref, toref, oforatref, main_equipment,
-            pid_page, confidence, bbox_x, bbox_y, bbox_w, bbox_h,
-            review_status, detection_status, evidence
-          ) VALUES (
-            $1, $2, $3, $4,
-            $5, $6,
-            $7, $8, $9, $10, $11,
-            $12, $13, $14, $15, $16,
-            $17, $18, $19, $20, $21, $22,
-            'PENDING', 'DETECTED', $23
-          )`,
-          [
-            detectionId,
-            jobId,
-            documentId,
-            documentPageId,
-            item.legendId,
-            item.legendSymbolId,
-            item.assetTag,
-            item.assetType,
-            item.equipmentClass,
-            item.description,
-            item.service,
-            item.size,
-            item.fromRef,
-            item.toRef,
-            item.ofOrAtRef,
-            item.mainEquipment,
-            page,
-            Math.min(1.0, Math.max(0.1, item.confidence)),
-            item.globalBbox.x,
-            item.globalBbox.y,
-            item.globalBbox.width,
-            item.globalBbox.height,
-            JSON.stringify([
-              `Detected via AGY Tiled Multi-Region Agent (Region ${item.regionIndex + 1})`,
-              ...(item.bindMethod ? [`Legend bound via ${item.bindMethod} (${item.assetType} -> ${item.shortType})`] : []),
-              ...(item.size ? [`Size/Spec: ${item.size}`] : []),
-              ...(item.fromRef ? [`From: ${item.fromRef}`] : []),
-              ...(item.toRef ? [`To: ${item.toRef}`] : []),
-            ]),
-          ],
-        );
+            await txClient.query(
+              `INSERT INTO detections (
+                id, job_id, document_id, document_page_id,
+                legend_id, legend_symbol_id,
+                asset_tag, asset_type, equipment_class, description, service,
+                size, fromref, toref, oforatref, main_equipment,
+                pid_page, confidence, bbox_x, bbox_y, bbox_w, bbox_h,
+                review_status, detection_status, evidence
+              ) VALUES (
+                $1, $2, $3, $4,
+                $5, $6,
+                $7, $8, $9, $10, $11,
+                $12, $13, $14, $15, $16,
+                $17, $18, $19, $20, $21, $22,
+                'PENDING', 'DETECTED', $23
+              )`,
+              [
+                detectionId,
+                jobId,
+                documentId,
+                documentPageId,
+                item.legendId,
+                item.legendSymbolId,
+                item.assetTag,
+                item.assetType,
+                item.equipmentClass,
+                item.description,
+                item.service,
+                item.size,
+                item.fromRef,
+                item.toRef,
+                item.ofOrAtRef,
+                item.mainEquipment,
+                page,
+                Math.min(1.0, Math.max(0.1, item.confidence)),
+                item.globalBbox.x,
+                item.globalBbox.y,
+                item.globalBbox.width,
+                item.globalBbox.height,
+                JSON.stringify([
+                  `Detected via AGY Tiled Multi-Region Agent (Region ${item.regionIndex + 1})`,
+                  ...(item.bindMethod ? [`Legend bound via ${item.bindMethod} (${item.assetType} -> ${item.shortType})`] : []),
+                  ...(item.size ? [`Size/Spec: ${item.size}`] : []),
+                  ...(item.fromRef ? [`From: ${item.fromRef}`] : []),
+                  ...(item.toRef ? [`To: ${item.toRef}`] : []),
+                ]),
+              ],
+            );
 
-        const mdoId = uuidv4();
-        await db.query(
-          `INSERT INTO detection_mdo_records (
-            id, document_id, detection_id,
-            tag_no_proposed, equipment_type_short, equipment_name,
-            description, size, from_value, to_value, of_value, at_value,
-            approval_status, created_at, updated_at
-          ) VALUES (
-            $1, $2, $3,
-            $4, $5, $6,
-            $7, $8, $9, $10, $11, $12,
-            'PENDING', NOW(), NOW()
-          )`,
-          [
-            mdoId,
-            documentId,
-            detectionId,
-            item.assetTag,
-            item.shortType,
-            item.equipmentName,
-            item.description,
-            item.size,
-            item.fromRef,
-            item.toRef,
-            item.mainEquipment,
-            atValue,
-          ],
-        );
+            const mdoId = uuidv4();
+            await txClient.query(
+              `INSERT INTO detection_mdo_records (
+                id, document_id, detection_id,
+                tag_no_proposed, equipment_type_short, equipment_name,
+                description, size, from_value, to_value, of_value, at_value,
+                approval_status, created_at, updated_at
+              ) VALUES (
+                $1, $2, $3,
+                $4, $5, $6,
+                $7, $8, $9, $10, $11, $12,
+                'PENDING', NOW(), NOW()
+              )`,
+              [
+                mdoId,
+                documentId,
+                detectionId,
+                item.assetTag,
+                item.shortType,
+                item.equipmentName,
+                item.description,
+                item.size,
+                item.fromRef,
+                item.toRef,
+                item.mainEquipment,
+                atValue,
+              ],
+            );
 
-        totalDetectionsCount++;
+            totalDetectionsCount++;
+          }
+          await txClient.query('COMMIT');
+        } catch (txErr) {
+          await txClient.query('ROLLBACK').catch(() => {});
+          throw txErr;
+        } finally {
+          txClient.release();
+        }
       }
     }
 
@@ -937,7 +1005,23 @@ Then reply "REGION_SAVED".`;
       [errorMsg.slice(0, 2000), jobId],
     );
   } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (signal) signal.removeEventListener('abort', onParentAbort);
     clearAgyUsageCache();
+    // Best-effort cleanup of temp job folders older than 7 days to prevent unbounded disk growth
+    try {
+      const jobsRoot = path.resolve(process.cwd(), 'storage', 'jobs');
+      if (fs.existsSync(jobsRoot)) {
+        const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        for (const entry of fs.readdirSync(jobsRoot)) {
+          if (entry === jobId) continue;
+          const full = path.join(jobsRoot, entry);
+          const st = fs.statSync(full);
+          if (st.isDirectory() && st.mtimeMs < cutoff) {
+            fs.rmSync(full, { recursive: true, force: true });
+          }
+        }
+      }
+    } catch {}
   }
 }

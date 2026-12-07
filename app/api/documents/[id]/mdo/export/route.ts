@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import ExcelJS from 'exceljs';
 import db from '@/lib/db';
+import { formatPdfBboxPx, getDocumentPdfPageSizes } from '@/lib/pdf-coordinates';
 
 const HEADERS = [
   'Equipment Tag / Assets Tag',
@@ -12,6 +13,7 @@ const HEADERS = [
   'Of',
   'At',
   'Description',
+  'PDF Coordinates (px)',
 ];
 
 export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -23,7 +25,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     // Fetch records for approved detections
     let rows = (await db.query(
        `SELECT m.tag_no_proposed, m.equipment_type_short, m.equipment_name, m.size,
-               m.from_value, m.to_value, m.of_value, m.at_value, m.description
+               m.from_value, m.to_value, m.of_value, m.at_value, m.description,
+               d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h, d.pid_page
         FROM detection_mdo_records m
         JOIN detections d ON d.id = m.detection_id
         WHERE m.document_id=$1 
@@ -37,7 +40,8 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     if (rows.length === 0) {
       rows = (await db.query(
         `SELECT m.tag_no_proposed, m.equipment_type_short, m.equipment_name, m.size,
-                m.from_value, m.to_value, m.of_value, m.at_value, m.description
+                m.from_value, m.to_value, m.of_value, m.at_value, m.description,
+                d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h, d.pid_page
          FROM detection_mdo_records m
          JOIN detections d ON d.id = m.detection_id
          WHERE m.document_id=$1 
@@ -49,11 +53,14 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       )).rows;
     }
 
+    const { isPdf, pageSizes } = await getDocumentPdfPageSizes(id);
+
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet('Asset_Register_MDO');
     sheet.addRow(HEADERS);
 
     for (const row of rows) {
+      const coords = formatPdfBboxPx(row, pageSizes, isPdf) ?? '-';
       sheet.addRow([
         row.tag_no_proposed ?? '-',
         row.equipment_type_short ?? '-',
@@ -64,6 +71,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
         row.of_value ?? '-',
         row.at_value ?? '-',
         row.description ?? '-',
+        coords,
       ]);
     }
 
@@ -78,7 +86,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     sheet.autoFilter = { from: 'A1', to: `${String.fromCharCode(64 + HEADERS.length)}1` };
 
     // Set column widths
-    const widths = [24, 16, 26, 16, 24, 26, 24, 18, 50];
+    const widths = [24, 16, 26, 16, 24, 26, 24, 18, 50, 28];
     sheet.columns.forEach((col, idx) => {
       col.width = widths[idx] ?? 20;
     });

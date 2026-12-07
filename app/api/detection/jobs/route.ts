@@ -142,27 +142,14 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { getAgyUsage } = await import('@/lib/antigravity-headless-client');
-  const agyUsage = await getAgyUsage(true);
-  if (agyUsage.available) {
-    const tooManyRegionBoxes = isRegionScreenshotMode && (parsedCustomRegions?.length ?? 0) > 2;
-    const blockedByQuota = isRegionScreenshotMode
-      ? agyUsage.isExhausted || (tooManyRegionBoxes && agyUsage.isFullScanBlocked)
-      : agyUsage.isFullScanBlocked;
-
-    if (blockedByQuota) {
-      const msg = isRegionScreenshotMode && !agyUsage.isExhausted && tooManyRegionBoxes
-        ? `Kuota sisa ${agyUsage.minRemainingPct}% (<= 5%). Mode Region Screenshot dibatasi maksimal 2 kotak sekaligus agar kuota tidak habis di tengah jalan.`
-        : agyUsage.fullScanBlockedMessage || agyUsage.exhaustedMessage || 'Kuota Antigravity CLI menipis/habis. Tunggu reset kuota.';
-      return NextResponse.json(
-        {
-          error: msg,
-          quotaExceeded: true,
-          usage: agyUsage,
-        },
-        { status: 429 },
-      );
-    }
+  const { checkActiveProviderReadyForJob } = await import('@/lib/ai-providers');
+  const preflight = await checkActiveProviderReadyForJob({
+    isRegionScreenshot: isRegionScreenshotMode,
+    regionBoxCount: parsedCustomRegions?.length ?? 0,
+    actionLabel: 'menjalankan deteksi P&ID',
+  });
+  if (!preflight.ok) {
+    return NextResponse.json(preflight.body, { status: preflight.status });
   }
 
   const user = await getCurrentUser(request);

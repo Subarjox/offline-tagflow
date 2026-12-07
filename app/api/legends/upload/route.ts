@@ -122,17 +122,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { getAgyUsage } = await import('@/lib/antigravity-headless-client');
-    const agyUsage = await getAgyUsage(true);
-    if (agyUsage.available && agyUsage.isFullScanBlocked) {
-      return NextResponse.json(
-        {
-          error: agyUsage.fullScanBlockedMessage || 'Kuota Antigravity CLI <= 5%. Tunggu reset sebelum memindai legend.',
-          quotaExceeded: true,
-          usage: agyUsage,
-        },
-        { status: 429 },
-      );
+    const { checkActiveProviderReadyForJob } = await import('@/lib/ai-providers');
+    const preflight = await checkActiveProviderReadyForJob({
+      actionLabel: 'memindai legend',
+    });
+    if (!preflight.ok) {
+      return NextResponse.json(preflight.body, { status: preflight.status });
     }
 
     const legendId = uuidv4();

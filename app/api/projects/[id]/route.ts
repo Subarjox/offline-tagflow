@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import db from '@/lib/db';
 import { getCurrentUser, isPrivileged } from '@/lib/auth';
+import { fetchProjectTags, parseTagIdsInput, syncProjectTags, ensureProjectTagsSchema } from '@/lib/project-tags';
 
 export async function GET(
   request: NextRequest,
@@ -8,6 +9,7 @@ export async function GET(
 ) {
   const { id } = await params;
   try {
+    await ensureProjectTagsSchema();
     const user = await getCurrentUser(request);
     const result = await db.query(
       `SELECT p.*,
@@ -16,7 +18,23 @@ export async function GET(
          (SELECT COUNT(*)::int FROM documents d WHERE d.project_id = p.id) AS document_count,
          (SELECT COUNT(*)::int FROM detection_jobs j WHERE j.project_id = p.id) AS job_count,
          (SELECT COUNT(*)::int FROM detections det JOIN documents doc ON det.document_id = doc.id WHERE doc.project_id = p.id) AS detection_count,
-         (SELECT COUNT(*)::int FROM assets a WHERE a.project_id = p.id) AS asset_count
+         (SELECT COUNT(*)::int FROM assets a WHERE a.project_id = p.id) AS asset_count,
+         COALESCE(
+           (
+             SELECT json_agg(
+               json_build_object(
+                 'id', t.id,
+                 'name', t.name,
+                 'color', t.color
+               )
+               ORDER BY LOWER(t.name) ASC
+             )
+             FROM project_tag_links ptl
+             JOIN project_tags t ON t.id = ptl.tag_id
+             WHERE ptl.project_id = p.id
+           ),
+           '[]'::json
+         ) AS tags
        FROM projects p
        LEFT JOIN users u ON p.owner_id = u.id
        WHERE p.id = $1`,
@@ -41,11 +59,21 @@ export async function PUT(
 ) {
   const { id } = await params;
   try {
+    await ensureProjectTagsSchema();
     const user = await getCurrentUser(request);
     const body = await request.json();
     const name = typeof body.name === 'string' ? body.name.trim() : undefined;
     const description = typeof body.description === 'string' ? body.description.trim() : undefined;
     const visibility = body.visibility === 'PUBLIC' || body.visibility === 'PRIVATE' ? body.visibility : undefined;
+
+    let parsedTagIds: string[] | undefined;
+    if (body.tag_ids !== undefined) {
+      const tagRes = parseTagIdsInput(body.tag_ids);
+      if (!tagRes.ok) {
+        return NextResponse.json({ error: tagRes.error }, { status: 400 });
+      }
+      parsedTagIds = tagRes.tagIds;
+    }
 
     // Check project exists
     const existing = await db.query('SELECT * FROM projects WHERE id = $1', [id]);
@@ -70,24 +98,33 @@ export async function PUT(
     }
     if (description !== undefined) {
       updates.push(`description = $${idx++}`);
-      values.push(description);
+      values.push(description || null);
     }
     if (visibility !== undefined) {
       updates.push(`visibility = $${idx++}`);
       values.push(visibility);
     }
 
-    if (updates.length === 0) {
-      return NextResponse.json(currentProject);
+    if (updates.length === 0 && parsedTagIds === undefined) {
+      const tags = await fetchProjectTags(db, id);
+      return NextResponse.json({ ...currentProject, tags });
     }
 
-    values.push(id);
-    const result = await db.query(
-      `UPDATE projects SET ${updates.join(', ')} WHERE id = $${idx} RETURNING *`,
-      values
-    );
+    let updatedRow = currentProject;
+    if (updates.length > 0) {
+      values.push(id);
+      const result = await db.query(
+        `UPDATE projects SET ${updates.join(', ')} WHERE id = $${idx} RETURNING *`,
+        values
+      );
+      updatedRow = result.rows[0];
+    }
 
-    return NextResponse.json(result.rows[0]);
+    const tags = parsedTagIds !== undefined
+      ? await syncProjectTags(db, id, parsedTagIds)
+      : await fetchProjectTags(db, id);
+
+    return NextResponse.json({ ...updatedRow, tags });
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     console.error("[projects/[id] PUT]", msg);

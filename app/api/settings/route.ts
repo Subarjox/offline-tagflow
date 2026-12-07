@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool } from '@/lib/db';
 import { env } from '@/lib/env';
-import { clearAiConfigCache } from '@/lib/ai-config';
+import { clearAiConfigCache, ensureAiSettingsColumns } from '@/lib/ai-config';
 import { clearTuningCache, getTuning, type TuningOverrides } from '@/lib/tuning';
 
 /** Editable in the UI. Everything else in `tuning` is env-only by design. */
@@ -17,6 +17,7 @@ const EDITABLE_GROUPS = [
 
 export async function GET() {
   try {
+    await ensureAiSettingsColumns();
     const result = await pool.query(
       `SELECT ai_provider, 
               gemini_model, deepseek_model, openai_model, openai_base_url, anthropic_model,
@@ -82,6 +83,7 @@ async function envOnlySettings(): Promise<Record<string, unknown>> {
     gemini_model: env.GEMINI_MODEL,
     deepseek_model: env.DEEPSEEK_MODEL,
     openai_model: env.OPENAI_MODEL,
+    openai_base_url: env.OPENAI_BASE_URL || '',
     anthropic_model: env.ANTHROPIC_MODEL,
     effort: tuning.model.agyEffort,
     has_gemini_key: Boolean(env.GEMINI_API_KEY),
@@ -115,6 +117,7 @@ function serializableTuning(value: unknown): unknown {
 
 export async function PUT(req: NextRequest) {
   try {
+    await ensureAiSettingsColumns();
     const body = (await req.json()) as Record<string, unknown>;
     const {
       ai_provider,
@@ -142,18 +145,18 @@ export async function PUT(req: NextRequest) {
       updates.push(`ai_provider = $${paramIdx++}`);
       values.push(ai_provider as string);
     }
-    if (gemini_api_key !== undefined) { updates.push(`gemini_api_key = $${paramIdx++}`); values.push((gemini_api_key as string) || null); }
-    if (deepseek_api_key !== undefined) { updates.push(`deepseek_api_key = $${paramIdx++}`); values.push((deepseek_api_key as string) || null); }
-    if (openai_api_key !== undefined) { updates.push(`openai_api_key = $${paramIdx++}`); values.push((openai_api_key as string) || null); }
-    if (anthropic_api_key !== undefined) { updates.push(`anthropic_api_key = $${paramIdx++}`); values.push((anthropic_api_key as string) || null); }
-    if (gemini_model) { updates.push(`gemini_model = $${paramIdx++}`); values.push(gemini_model as string); }
-    if (deepseek_model) { updates.push(`deepseek_model = $${paramIdx++}`); values.push(deepseek_model as string); }
-    if (openai_model) { updates.push(`openai_model = $${paramIdx++}`); values.push(openai_model as string); }
+    if (gemini_api_key !== undefined) { updates.push(`gemini_api_key = $${paramIdx++}`); values.push(typeof gemini_api_key === 'string' && gemini_api_key.trim() ? gemini_api_key.trim() : null); }
+    if (deepseek_api_key !== undefined) { updates.push(`deepseek_api_key = $${paramIdx++}`); values.push(typeof deepseek_api_key === 'string' && deepseek_api_key.trim() ? deepseek_api_key.trim() : null); }
+    if (openai_api_key !== undefined) { updates.push(`openai_api_key = $${paramIdx++}`); values.push(typeof openai_api_key === 'string' && openai_api_key.trim() ? openai_api_key.trim() : null); }
+    if (anthropic_api_key !== undefined) { updates.push(`anthropic_api_key = $${paramIdx++}`); values.push(typeof anthropic_api_key === 'string' && anthropic_api_key.trim() ? anthropic_api_key.trim() : null); }
+    if (typeof gemini_model === 'string' && gemini_model.trim()) { updates.push(`gemini_model = $${paramIdx++}`); values.push(gemini_model.trim()); }
+    if (typeof deepseek_model === 'string' && deepseek_model.trim()) { updates.push(`deepseek_model = $${paramIdx++}`); values.push(deepseek_model.trim()); }
+    if (typeof openai_model === 'string' && openai_model.trim()) { updates.push(`openai_model = $${paramIdx++}`); values.push(openai_model.trim()); }
     if (openai_base_url !== undefined) {
       updates.push(`openai_base_url = $${paramIdx++}`);
       values.push((openai_base_url as string)?.trim() || null);
     }
-    if (anthropic_model) { updates.push(`anthropic_model = $${paramIdx++}`); values.push(anthropic_model as string); }
+    if (typeof anthropic_model === 'string' && anthropic_model.trim()) { updates.push(`anthropic_model = $${paramIdx++}`); values.push(anthropic_model.trim()); }
 
     const validEffort =
       typeof effort === 'string' && ['low', 'medium', 'high', 'xhigh'].includes(effort)

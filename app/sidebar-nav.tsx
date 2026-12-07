@@ -9,7 +9,6 @@ import {
   FolderKanban,
   ScanSearch,
   GitFork,
-  FileText,
   BookOpen,
   BookOpenCheck,
   Settings,
@@ -37,13 +36,18 @@ interface SystemVersionStatus {
   checkError: string | null;
 }
 
-const MENU_ITEMS = [
+const MAIN_ITEMS = [
   { href: '/', label: 'Dashboard', icon: LayoutDashboard },
   { href: '/projects', label: 'Projects', icon: FolderKanban },
+];
+
+const TOOL_ITEMS = [
   { href: '/detection', label: 'Detection', icon: ScanSearch },
   { href: '/mdo', label: 'MDO Flow', icon: GitFork },
-  { href: '/documents', label: 'Documents', icon: FileText },
   { href: '/legends', label: 'Legends', icon: BookOpen },
+];
+
+const SETTINGS_ITEMS = [
   { href: '/guide', label: 'User Guide', icon: BookOpenCheck },
   { href: '/settings', label: 'Settings', icon: Settings },
 ];
@@ -162,13 +166,19 @@ export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
           const model =
             prov === 'openai'
               ? data.openai_model
-              : prov === 'gemini'
+              : prov === 'gemini' || prov === 'agy_headless'
               ? data.gemini_model
               : prov === 'anthropic'
               ? data.anthropic_model
               : data.deepseek_model;
+          const providerLabel =
+            prov === 'agy_headless'
+              ? 'AGY OAuth'
+              : prov === 'openai'
+              ? 'OpenAI-Compat'
+              : prov.charAt(0).toUpperCase() + prov.slice(1);
           setEngineInfo({
-            provider: prov === 'openai' ? 'OpenAI' : prov.charAt(0).toUpperCase() + prov.slice(1),
+            provider: providerLabel,
             model: model || '',
           });
         }
@@ -188,6 +198,18 @@ export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
   const isActive = (href: string) =>
     href === '/' ? pathname === '/' : pathname.startsWith(href);
 
+  const navGroups = [
+    { title: 'Main', items: MAIN_ITEMS },
+    { title: 'Tools', items: TOOL_ITEMS },
+    {
+      title: 'Settings',
+      items: [
+        ...SETTINGS_ITEMS,
+        ...(user?.role === 'SUPERADMIN' ? [{ href: '/users', label: 'User Management', icon: Users }] : []),
+      ],
+    },
+  ];
+
   return (
     <div
       style={{
@@ -197,6 +219,7 @@ export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
         justifyContent: 'space-between',
         padding: '24px 16px 20px',
         boxSizing: 'border-box',
+        overflowY: 'auto',
       }}
     >
       <div>
@@ -291,78 +314,77 @@ export default function SidebarNav({ onClose }: { onClose?: () => void } = {}) {
           )}
         </div>
 
-        {/* Group Label */}
-        <p
-          style={{
-            padding: '0 12px 10px',
-            fontSize: 10,
-            fontWeight: 700,
-            color: 'var(--sidebar-item-text, #DCE3FF)',
-            opacity: 0.65,
-            textTransform: 'uppercase',
-            letterSpacing: '0.08em',
-            margin: 0,
-          }}
-        >
-          Admin Tools
-        </p>
-
-        {/* Navigation Items */}
-        <nav style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {[
-            ...MENU_ITEMS,
-            ...(user?.role === 'SUPERADMIN' ? [{ href: '/users', label: 'User Management', icon: Users }] : []),
-          ].map(({ href, label, icon: Icon }) => {
-            const active = isActive(href);
-            return (
-              <Link
-                key={href}
-                href={href}
-                onClick={onClose}
+        {/* Grouped Navigation */}
+        <nav style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {navGroups.map((group) => (
+            <div key={group.title} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <p
                 style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 12,
-                  height: 44,
-                  padding: '0 14px',
-                  borderRadius: 'var(--radius-button, 10px)',
-                  textDecoration: 'none',
-                  fontSize: 14,
-                  fontWeight: 600,
-                  transition: 'all 150ms ease-out',
-                  color: active
-                    ? 'var(--sidebar-item-active-text, #1E2347)'
-                    : 'var(--sidebar-item-text, #DCE3FF)',
-                  background: active
-                    ? 'var(--sidebar-item-active-bg, #FFFFFF)'
-                    : 'transparent',
-                  boxShadow: active ? '0 4px 12px rgba(0, 0, 0, 0.1)' : 'none',
-                }}
-                onMouseEnter={(e) => {
-                  if (!active) {
-                    e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.1)';
-                    e.currentTarget.style.color = '#FFFFFF';
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (!active) {
-                    e.currentTarget.style.backgroundColor = 'transparent';
-                    e.currentTarget.style.color = 'var(--sidebar-item-text, #DCE3FF)';
-                  }
+                  padding: '0 12px 6px',
+                  fontSize: 10,
+                  fontWeight: 700,
+                  color: 'var(--sidebar-item-text, #DCE3FF)',
+                  opacity: 0.65,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.08em',
+                  margin: 0,
                 }}
               >
-                <Icon
-                  size={19}
-                  strokeWidth={2}
-                  style={{
-                    color: active ? 'var(--primary, #3451D1)' : 'currentColor',
-                    flexShrink: 0,
-                  }}
-                />
-                <span style={{ whiteSpace: 'nowrap' }}>{label}</span>
-              </Link>
-            );
-          })}
+                {group.title}
+              </p>
+              {group.items.map(({ href, label, icon: Icon }) => {
+                const active = isActive(href);
+                return (
+                  <Link
+                    key={href}
+                    href={href}
+                    onClick={onClose}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 12,
+                      height: 40,
+                      padding: '0 14px',
+                      borderRadius: 'var(--radius-button, 10px)',
+                      textDecoration: 'none',
+                      fontSize: 14,
+                      fontWeight: 600,
+                      transition: 'all 150ms ease-out',
+                      color: active
+                        ? 'var(--sidebar-item-active-text, #1E2347)'
+                        : 'var(--sidebar-item-text, #DCE3FF)',
+                      background: active
+                        ? 'var(--sidebar-item-active-bg, #FFFFFF)'
+                        : 'transparent',
+                      boxShadow: active ? '0 4px 12px rgba(0, 0, 0, 0.1)' : 'none',
+                    }}
+                    onMouseEnter={(e) => {
+                      if (!active) {
+                        e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.1)';
+                        e.currentTarget.style.color = '#FFFFFF';
+                      }
+                    }}
+                    onMouseLeave={(e) => {
+                      if (!active) {
+                        e.currentTarget.style.backgroundColor = 'transparent';
+                        e.currentTarget.style.color = 'var(--sidebar-item-text, #DCE3FF)';
+                      }
+                    }}
+                  >
+                    <Icon
+                      size={19}
+                      strokeWidth={2}
+                      style={{
+                        color: active ? 'var(--primary, #3451D1)' : 'currentColor',
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ whiteSpace: 'nowrap' }}>{label}</span>
+                  </Link>
+                );
+              })}
+            </div>
+          ))}
         </nav>
       </div>
 

@@ -96,7 +96,7 @@ export default function DetectionBanner() {
               <ArrowRight size={14} />
             </Button>
           </Link>
-          <Link href="/documents" style={{ textDecoration: 'none' }}>
+          <Link href="/projects" style={{ textDecoration: 'none' }}>
             <Button
               variant="ghost"
               size="md"
