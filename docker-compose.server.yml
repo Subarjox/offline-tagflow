@@ -1,0 +1,83 @@
+services:
+  offline-tagflow-web:
+    image: "${APP_IMAGE:-offline-tagflow:latest}"
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: offline_tagflow_app
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3010}:${PORT:-3010}"
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.offline-tagflow.rule=Host(`${APP_DOMAIN:?set APP_DOMAIN}`)"
+      - "traefik.http.routers.offline-tagflow.entrypoints=web,websecure"
+      - "traefik.http.services.offline-tagflow.loadbalancer.server.port=${PORT:-3010}"
+      - "traefik.http.routers.offline-tagflow.tls=true"
+      - "traefik.http.routers.offline-tagflow.tls.certresolver=mytlschallenge"
+    networks:
+      - root_default
+    environment:
+      NODE_ENV: production
+      PORT: ${PORT:-3010}
+      HOSTNAME: 0.0.0.0
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-password}@offline-tagflow-db:${POSTGRES_PORT:-5440}/${POSTGRES_DB:-asset_detection}"
+      STORAGE_PATH: /app/storage
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET}
+      AI_PROVIDER: ${AI_PROVIDER:-agy_headless}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash-high}
+      AGY_DETECTION_EFFORT: ${AGY_DETECTION_EFFORT:-medium}
+      AGY_REGION_CONCURRENCY: ${AGY_REGION_CONCURRENCY:-3}
+    command: ["sh", "-c", "exec ./node_modules/.bin/next start -H 0.0.0.0 -p ${PORT:-3010}"]
+    volumes:
+      - ./storage:/app/storage
+      - offline_tagflow_agy_gemini:/root/.gemini
+      - offline_tagflow_agy_config:/root/.config/antigravity
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${PORT:-3010}/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      offline-tagflow-db:
+        condition: service_healthy
+
+  offline-tagflow-db:
+    image: pgvector/pgvector:pg16
+    container_name: offline_tagflow_db
+    restart: unless-stopped
+    # Use port 5440
+    command: ["postgres", "-p", "${POSTGRES_PORT:-5440}"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-asset_detection}
+    expose:
+      - "${POSTGRES_PORT:-5440}"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5440}:${POSTGRES_PORT:-5440}"
+    volumes:
+      - offline_tagflow_db_data:/var/lib/postgresql/data
+      - ./sql:/docker-sql:ro
+      - ./sql/docker-init/00-bootstrap.sql:/docker-entrypoint-initdb.d/00-bootstrap.sql:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-asset_detection} -p ${POSTGRES_PORT:-5440}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - root_default
+
+volumes:
+  offline_tagflow_db_data:
+  offline_tagflow_agy_gemini:
+  offline_tagflow_agy_config:
+
+networks:
+  root_default:
+    external: true

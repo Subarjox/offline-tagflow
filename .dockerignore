@@ -1,0 +1,53 @@
+# Dependencies & build output
+node_modules
+.next
+out
+build
+coverage
+*.tsbuildinfo
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Git, IDE, OS & environment files
+.git
+.gitignore
+.gitattributes
+.playwright-mcp
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+.claude
+.gemini
+.env
+.env.*
+*.pem
+
+# Docker, docs, Windows launcher & DB SQL (mounted directly to DB container)
+Dockerfile
+docker-compose*.yml
+.dockerignore
+*.md
+start.bat
+sql
+scripts
+
+# Runtime data & local artifacts (mounted via volumes on server)
+storage
+pgdata
+scratch
+expected_output
+fixtures
+dataset_yolo
+dist-worker
+fahreza
+__pycache__
+*.pyc
+.pytest_cache
+*.pt
+*.onnx
+*.zip
+dump.rdb
