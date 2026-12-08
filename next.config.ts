@@ -10,7 +10,7 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   // Prevent Next.js from bundling native/ESM-only packages — let Node.js handle them directly
-  serverExternalPackages: ['mupdf', 'sharp', 'canvas'],
+  serverExternalPackages: ['mupdf', 'sharp', 'canvas', 'exceljs'],
 
   async headers() {
     return [

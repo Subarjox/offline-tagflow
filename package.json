@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "type-check": "tsc --noEmit",
     "postinstall": "node -e \"const fs=require('fs'); if(fs.existsSync('node_modules/pdfjs-dist/build/pdf.worker.min.mjs')) fs.copyFileSync('node_modules/pdfjs-dist/build/pdf.worker.min.mjs', 'public/pdf.worker.min.mjs');\""
   },
   "dependencies": {
@@ -21,7 +22,7 @@
     "exceljs": "^4.4.0",
     "lucide-react": "^1.45.0",
     "mupdf": "^1.28.1",
-    "next": "16.3.5",
+    "next": "16.5.1",
     "p-queue": "^8.0.1",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "4.10.38",
@@ -41,9 +42,16 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.3.5",
+    "eslint-config-next": "16.5.1",
     "tailwindcss": "^4",
     "tsx": "^4.23.13",
     "typescript": "^5"
+  },
+  "overrides": {
+    "glob": "^14.0.6",
+    "exceljs": {
+      "unzipper": "^0.12.5",
+      "uuid": "^11.1.1"
+    }
   }
 }
