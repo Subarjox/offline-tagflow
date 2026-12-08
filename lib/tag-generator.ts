@@ -107,29 +107,249 @@ export interface ParsedTagPattern {
   prefix: string;
   digits: number;
   delimiter: string;
+  beforeSeq: string;
+  afterSeq: string;
+}
+
+export interface DetectedTagStyleContext {
+  field?: string | null;
+  unit?: string | null;
+  area?: string | null;
+  digits?: number;
+  delimiter?: string;
+  suffix?: string;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
- * Extracts the prefix, delimiter, and digit count from a pattern like "GTV-###" or "P-####" or "TK001".
+ * Infers naming conventions (field/unit prefix, separator, sequence digit width,
+ * replacement suffix like `/00`) from tags already detected on a P&ID / project.
  */
-export function extractPrefixAndDigitsFromPattern(pattern: string): ParsedTagPattern {
-  const trimmed = pattern.trim().toUpperCase();
-  // Match letters, optional delimiter (-, _, or empty), followed by hashes or digits
-  const m = trimmed.match(/^([A-Z]+)([-_]?)(#+|\d+)$/);
-  if (m) {
-    const prefix = m[1];
-    const delimiter = m[2] || '';
-    const digitsCount = m[3].length > 0 ? m[3].length : 3;
-    return { prefix, digits: digitsCount, delimiter };
+export function inferTagStyleFromDetectedTags(
+  existingTags: Iterable<string>
+): DetectedTagStyleContext {
+  const fieldCounts = new Map<string, number>();
+  const digitCounts = new Map<number, number>();
+  const suffixCounts = new Map<string, number>();
+  const delimCounts = new Map<string, number>();
+
+  for (const raw of existingTags) {
+    if (!raw || typeof raw !== 'string') continue;
+    const tag = raw.trim().toUpperCase();
+    if (!tag) continue;
+
+    // Detect replacement suffix like /00, /01
+    let core = tag;
+    const slashMatch = tag.match(/(\/\d{1,3})$/);
+    if (slashMatch) {
+      suffixCounts.set(slashMatch[1], (suffixCounts.get(slashMatch[1]) ?? 0) + 1);
+      core = tag.slice(0, -slashMatch[1].length);
+    } else {
+      suffixCounts.set('', (suffixCounts.get('') ?? 0) + 1);
+    }
+
+    // Analyze delimited segments, e.g. PBM-PT-0001 or 10-GTV-001 or 30756-PT-1020A
+    const delimMatch = core.match(/[-_]/);
+    if (delimMatch) {
+      delimCounts.set(delimMatch[0], (delimCounts.get(delimMatch[0]) ?? 0) + 1);
+    }
+    const parts = core.split(/[-_]/).filter(Boolean);
+    if (parts.length >= 3 && /^[A-Z0-9]{1,8}$/.test(parts[0]) && /\d+$/.test(parts[parts.length - 1])) {
+      fieldCounts.set(parts[0], (fieldCounts.get(parts[0]) ?? 0) + 1);
+    }
+
+    const numMatch = core.match(/(\d+)[A-Z]?$/);
+    if (numMatch && numMatch[1].length >= 2 && numMatch[1].length <= 6) {
+      const len = numMatch[1].length;
+      digitCounts.set(len, (digitCounts.get(len) ?? 0) + 1);
+    }
   }
 
-  // Fallback if no digits/hashes specified (e.g. "GTV" or "P-")
-  const m2 = trimmed.match(/^([A-Z]+)([-_]?)$/);
-  if (m2) {
-    return { prefix: m2[1], digits: 3, delimiter: m2[2] || '-' };
+  let topField: string | null = null;
+  let topFieldCount = 0;
+  let totalFieldCandidates = 0;
+  for (const [k, c] of fieldCounts.entries()) {
+    totalFieldCandidates += c;
+    if (c > topFieldCount) {
+      topFieldCount = c;
+      topField = k;
+    }
+  }
+  // Only adopt inferred field if clearly present (at least 2 matching tags or >50% of multi-segment tags)
+  if (topField && topFieldCount < 2 && topFieldCount <= totalFieldCandidates / 2) {
+    topField = null;
   }
 
-  return { prefix: trimmed.replace(/[^A-Z0-9]/g, '') || 'EQ', digits: 3, delimiter: '-' };
+  let topDigits: number | undefined;
+  let topDigitsCount = 0;
+  for (const [len, c] of digitCounts.entries()) {
+    if (c > topDigitsCount) {
+      topDigitsCount = c;
+      topDigits = len;
+    }
+  }
+
+  let topSuffix = '';
+  let topSuffixCount = 0;
+  for (const [suf, c] of suffixCounts.entries()) {
+    if (c > topSuffixCount) {
+      topSuffixCount = c;
+      topSuffix = suf;
+    }
+  }
+
+  let topDelim = '-';
+  let topDelimCount = 0;
+  for (const [del, c] of delimCounts.entries()) {
+    if (c > topDelimCount) {
+      topDelimCount = c;
+      topDelim = del;
+    }
+  }
+
+  return {
+    field: topField,
+    unit: topField,
+    area: topField,
+    digits: topDigits,
+    delimiter: topDelim,
+    suffix: topSuffix,
+  };
+}
+
+/**
+ * Resolves dynamic placeholders like `{FIELD}`, `{UNIT}`, `{AREA}` inside a template.
+ * If no value is known for a placeholder, cleanly strips the placeholder and one adjacent delimiter.
+ */
+export function resolvePatternPlaceholders(
+  pattern: string,
+  context?: DetectedTagStyleContext
+): string {
+  let out = pattern.trim().toUpperCase();
+  const placeholderMap: Record<string, string | null | undefined> = {
+    FIELD: context?.field,
+    UNIT: context?.unit ?? context?.field,
+    AREA: context?.area ?? context?.field,
+    PLANT: context?.field,
+    TRAIN: context?.unit ?? context?.field,
+  };
+
+  out = out.replace(/\{([A-Z0-9_]+)\}/g, (_match, key: string) => {
+    const val = placeholderMap[key];
+    return val && val.trim() ? val.trim().toUpperCase() : '__UNRESOLVED_PLACEHOLDER__';
+  });
+
+  // Cleanly remove unresolved placeholder + adjacent separator so `{FIELD}-VLV-####/00` -> `VLV-####/00`
+  out = out
+    .replace(/__UNRESOLVED_PLACEHOLDER__[-_\/]/g, '')
+    .replace(/[-_\/]__UNRESOLVED_PLACEHOLDER__/g, '')
+    .replace(/__UNRESOLVED_PLACEHOLDER__/g, '');
+
+  return out;
+}
+
+/**
+ * Extracts template segments from simple ("GTV-###", "P###") or corporate multi-segment
+ * patterns ("{FIELD}-VLV-####/00", "10-GTV-###", "PBM-P-0001/00").
+ */
+export function extractPrefixAndDigitsFromPattern(
+  pattern: string,
+  defaultDigits = 3,
+  context?: DetectedTagStyleContext
+): ParsedTagPattern {
+  const resolved = resolvePatternPlaceholders(pattern, context);
+
+  // Locate explicit wildcard counter block (#+ or \*+), e.g. PBM-VLV-####/00
+  const seqMatch = resolved.match(/([\#\*]+)/);
+  if (seqMatch && seqMatch.index !== undefined) {
+    const beforeSeq = resolved.slice(0, seqMatch.index);
+    const afterSeq = resolved.slice(seqMatch.index + seqMatch[1].length);
+    const digitsCount = seqMatch[1].length;
+    const delimMatch = beforeSeq.match(/([-_])$/);
+    const delimiter = delimMatch ? delimMatch[1] : '';
+    const prefix = beforeSeq.replace(/[-_]+$/, '') || 'EQ';
+    return {
+      prefix,
+      digits: digitsCount,
+      delimiter,
+      beforeSeq,
+      afterSeq,
+    };
+  }
+
+  // Fallback: pattern has literal sample digits before optional suffix, e.g. "PBM-VLV-0001/00" or "GTV-001"
+  const sampleMatch = resolved.match(/^(.*?)(\d{2,6})([A-Z]?(?:\/\d{1,3})?)$/);
+  if (sampleMatch && sampleMatch[1].replace(/[-_]/g, '').length > 0) {
+    const beforeSeq = sampleMatch[1];
+    const digitsCount = sampleMatch[2].length;
+    const afterSeq = sampleMatch[3] || '';
+    const delimMatch = beforeSeq.match(/([-_])$/);
+    const delimiter = delimMatch ? delimMatch[1] : '';
+    const prefix = beforeSeq.replace(/[-_]+$/, '') || 'EQ';
+    return {
+      prefix,
+      digits: digitsCount,
+      delimiter,
+      beforeSeq,
+      afterSeq,
+    };
+  }
+
+  // Prefix-only pattern like "PSV" or "P-"
+  const clean = resolved.replace(/[^A-Z0-9\-_]/g, '') || 'EQ';
+  const hasTrailingDelim = /[-_]$/.test(clean);
+  const delimiter = hasTrailingDelim ? clean.slice(-1) : (context?.delimiter ?? '-');
+  const beforeSeq = hasTrailingDelim ? clean : `${clean}${delimiter}`;
+  const prefix = clean.replace(/[-_]+$/, '') || 'EQ';
+  return {
+    prefix,
+    digits: context?.digits ?? defaultDigits,
+    delimiter,
+    beforeSeq,
+    afterSeq: context?.suffix ?? '',
+  };
+}
+
+/**
+ * Allocates the next collision-free incremental tag matching an arbitrary resolved template.
+ */
+export function allocateNextTagFromTemplate(
+  parsed: ParsedTagPattern,
+  existingProjectTags: Set<string> | string[]
+): string {
+  const tagSet = existingProjectTags instanceof Set
+    ? new Set(Array.from(existingProjectTags, (t) => t.trim().toUpperCase()))
+    : new Set(existingProjectTags.map((t) => String(t || '').trim().toUpperCase()).filter(Boolean));
+
+  const seqRegex = new RegExp(
+    `^${escapeRegExp(parsed.beforeSeq)}(\\d+)${escapeRegExp(parsed.afterSeq)}$`,
+    'i'
+  );
+
+  let maxNum = 0;
+  for (const tag of tagSet) {
+    if (!tag) continue;
+    const m = tag.match(seqRegex);
+    if (m && m[1]) {
+      const num = parseInt(m[1], 10);
+      if (Number.isFinite(num) && num > maxNum) {
+        maxNum = num;
+      }
+    }
+  }
+
+  let nextNum = maxNum + 1;
+  let candidateTag = `${parsed.beforeSeq}${String(nextNum).padStart(parsed.digits, '0')}${parsed.afterSeq}`;
+
+  while (tagSet.has(candidateTag.toUpperCase())) {
+    nextNum++;
+    candidateTag = `${parsed.beforeSeq}${String(nextNum).padStart(parsed.digits, '0')}${parsed.afterSeq}`;
+  }
+
+  return candidateTag;
 }
 
 /**
@@ -143,13 +363,13 @@ export function allocateNextProjectTag(
   existingProjectTags: Set<string> | string[],
   digits = 3,
 ): string {
-  const cleanPrefix = prefix.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  const cleanPrefix = prefix.replace(/[^A-Za-z0-9\-_]/g, '').toUpperCase() || 'EQ';
   const tagSet = existingProjectTags instanceof Set
     ? existingProjectTags
     : new Set(existingProjectTags);
 
-  // Regex matching existing tags for this prefix, e.g. GTV-001 or GTV001 or gtv-002
-  const prefixRegex = new RegExp(`^${cleanPrefix}[-_]?(\\d+)$`, 'i');
+  // Regex matching existing tags for this prefix, e.g. GTV-001 or GTV001 or PBM-VLV-0001
+  const prefixRegex = new RegExp(`^${escapeRegExp(cleanPrefix)}[-_]?(\\d+)$`, 'i');
 
   let maxNum = 0;
   for (const tag of tagSet) {
@@ -166,7 +386,6 @@ export function allocateNextProjectTag(
   let nextNum = maxNum + 1;
   let candidateTag = `${cleanPrefix}-${String(nextNum).padStart(digits, '0')}`;
 
-  // Extra safety guard: ensure candidateTag is never in tagSet (handles any suffix collisions)
   while (tagSet.has(candidateTag.toUpperCase())) {
     nextNum++;
     candidateTag = `${cleanPrefix}-${String(nextNum).padStart(digits, '0')}`;
@@ -195,27 +414,32 @@ export interface AutoTagOptions {
   legendSymbols?: LegendSymbolTagPatternRef[];
   defaultDigits?: number;
   allowGeneratedTags?: boolean;
+  styleContextOverride?: DetectedTagStyleContext;
 }
 
 /**
  * Loads all currently allocated asset tags for a project to ensure collision-free tag allocation.
+ * Optionally excludes specific detection IDs (e.g. when regenerating tags on a document).
  */
 export async function loadProjectExistingTags(
   db: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> },
   projectId: string | null | undefined,
+  excludeDetectionIds?: string[],
 ): Promise<Set<string>> {
   const set = new Set<string>();
   if (!projectId) return set;
 
   try {
+    const hasExclusions = Array.isArray(excludeDetectionIds) && excludeDetectionIds.length > 0;
     const res = await db.query(
       `SELECT DISTINCT UPPER(TRIM(d.asset_tag)) AS tag
        FROM detections d
        JOIN documents doc ON doc.id = d.document_id
        WHERE doc.project_id = $1
          AND d.asset_tag IS NOT NULL
-         AND TRIM(d.asset_tag) != ''`,
-      [projectId],
+         AND TRIM(d.asset_tag) != ''
+         ${hasExclusions ? 'AND NOT (d.id = ANY($2::uuid[]))' : ''}`,
+      hasExclusions ? [projectId, excludeDetectionIds] : [projectId],
     );
     for (const row of res.rows) {
       if (typeof row.tag === 'string' && row.tag.length > 0) {
@@ -232,19 +456,23 @@ export async function loadProjectExistingTags(
 /**
  * Applies project-level unique incremental auto-tagging to detections that do not have an OCR tag.
  *
- * 1. Honors symbol-level `tag_pattern` configured in the Legend.
- * 2. Falls back to standard ISA/PIP abbreviation when no pattern is configured.
- * 3. Enforces uniqueness across the entire project by checking and updating `existingProjectTags`.
- * 4. Records [Auto-Tag] evidence on every generated item for auditability.
+ * 1. Infers dominant company/P&ID naming style (field/unit prefix, digits, `/00` suffix) from existing detected tags.
+ * 2. Honors symbol-level `tag_pattern` configured in the Legend (including dynamic `{FIELD}` placeholders & suffixes).
+ * 3. Falls back to ISA/PIP abbreviation merged with inferred P&ID naming style when no pattern is configured.
+ * 4. Enforces collision-free uniqueness across the project and records [Auto-Tag] evidence.
  */
 export function applyProjectAutoTagging<T extends AutoTaggableDetection>(
   detections: T[],
   options: AutoTagOptions,
-): { generatedCount: number } {
-  const { existingProjectTags, legendSymbols = [], defaultDigits = 3, allowGeneratedTags = true } = options;
+): { generatedCount: number; inferredContext: DetectedTagStyleContext } {
+  const {
+    existingProjectTags,
+    legendSymbols = [],
+    defaultDigits = 3,
+    allowGeneratedTags = true,
+    styleContextOverride,
+  } = options;
   let generatedCount = 0;
-
-  if (!allowGeneratedTags) return { generatedCount: 0 };
 
   // Step 1: Pre-register any non-empty detected tags in this batch into the set
   // to prevent collision if an OCR tag matches the prefix in this batch.
@@ -254,54 +482,80 @@ export function applyProjectAutoTagging<T extends AutoTaggableDetection>(
     }
   }
 
+  const baseInferred = inferTagStyleFromDetectedTags(existingProjectTags);
+  const inferredContext: DetectedTagStyleContext = {
+    ...baseInferred,
+    ...styleContextOverride,
+    field: styleContextOverride?.field ?? baseInferred.field,
+    unit: styleContextOverride?.unit ?? baseInferred.unit,
+    area: styleContextOverride?.area ?? baseInferred.area,
+  };
+
+  if (!allowGeneratedTags) return { generatedCount: 0, inferredContext };
+
   // Step 2: For any item missing a tag, allocate next incremental tag
   for (const det of detections) {
     if (det.assetTag && det.assetTag.trim().length > 0) {
       continue;
     }
 
-    // Resolve matching legend symbol to check configured tag_pattern
+    // Resolve matching legend symbol (prefer exact legendSymbol ID match first)
     let pattern: string | null = null;
     if (legendSymbols.length > 0) {
-      const matched = legendSymbols.find(
-        (s) =>
-          (det.legendSymbol && (s.id === det.legendSymbol || s.symbol_name === det.legendSymbol || s.asset_type === det.legendSymbol)) ||
-          s.asset_type.toLowerCase() === det.assetType.toLowerCase() ||
-          (s.symbol_name && s.symbol_name.toLowerCase() === det.assetType.toLowerCase()),
-      );
-      if (matched?.tag_pattern) {
-        pattern = matched.tag_pattern;
+      const symIdMatched = det.legendSymbol
+        ? legendSymbols.find(
+            (s) =>
+              s.id === det.legendSymbol ||
+              s.symbol_name === det.legendSymbol ||
+              s.asset_type === det.legendSymbol
+          )
+        : undefined;
+      const typeMatched =
+        symIdMatched ??
+        legendSymbols.find(
+          (s) =>
+            (s.symbol_name && s.symbol_name.toLowerCase() === det.assetType.toLowerCase()) ||
+            s.asset_type.toLowerCase() === det.assetType.toLowerCase()
+        );
+      if (typeMatched?.tag_pattern) {
+        pattern = typeMatched.tag_pattern;
       }
     }
 
-    let prefix = '';
-    let digits = defaultDigits;
-
+    let parsed: ParsedTagPattern;
     if (pattern) {
-      const parsed = extractPrefixAndDigitsFromPattern(pattern);
-      prefix = parsed.prefix;
-      digits = parsed.digits;
+      parsed = extractPrefixAndDigitsFromPattern(pattern, defaultDigits, inferredContext);
     } else {
-      prefix = suggestAbbreviation(det.assetType, det.legendSymbol);
+      const baseCode = suggestAbbreviation(det.assetType, det.legendSymbol);
+      const delim = inferredContext.delimiter ?? '-';
+      const leadField = inferredContext.field ? `${inferredContext.field}${delim}` : '';
+      const beforeSeq = `${leadField}${baseCode}${delim}`;
+      parsed = {
+        prefix: `${leadField}${baseCode}`.replace(/[-_]+$/, ''),
+        digits: inferredContext.digits ?? defaultDigits,
+        delimiter: delim,
+        beforeSeq,
+        afterSeq: inferredContext.suffix ?? '',
+      };
     }
 
-    const allocatedTag = allocateNextProjectTag(prefix, existingProjectTags, digits);
+    const allocatedTag = allocateNextTagFromTemplate(parsed, existingProjectTags);
     existingProjectTags.add(allocatedTag.toUpperCase());
 
     det.assetTag = allocatedTag;
     if (!Array.isArray(det.evidence)) {
       det.evidence = [];
     }
-    det.evidence.push(`[Auto-Tag] Generated unique project tag ${allocatedTag} (${prefix})`);
+    det.evidence.push(`[Auto-Tag] Generated unique project tag ${allocatedTag} (${parsed.prefix})`);
 
     if (det.detEvidence && typeof det.detEvidence === 'object') {
       det.detEvidence.autoGeneratedTag = true;
-      det.detEvidence.allocatedPrefix = prefix;
+      det.detEvidence.allocatedPrefix = parsed.prefix;
     }
 
     generatedCount++;
   }
 
-  return { generatedCount };
+  return { generatedCount, inferredContext };
 }
 

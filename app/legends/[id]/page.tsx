@@ -408,11 +408,13 @@ function AddSymbolForm({
 function TagPatternManagerModal({
   legendId,
   symbols,
+  initialOpenRuleUploader = false,
   onClose,
   onSaved,
 }: {
   legendId: string;
   symbols: LegendSymbol[];
+  initialOpenRuleUploader?: boolean;
   onClose: () => void;
   onSaved: (updatedSymbols: LegendSymbol[]) => void;
 }) {
@@ -428,7 +430,72 @@ function TagPatternManagerModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Corporate procedure PDF extraction state
+  const [showRuleUploader, setShowRuleUploader] = useState(initialOpenRuleUploader);
+  const [ruleFile, setRuleFile] = useState<File | null>(null);
+  const [extractingRules, setExtractingRules] = useState(false);
+  const [applyOnlyEmpty, setApplyOnlyEmpty] = useState(false);
+  const [ruleSummary, setRuleSummary] = useState<{
+    standardName: string;
+    equipmentTagTemplate: string;
+    exampleTags: string[];
+    notes: string | null;
+    scannedPagesAnalyzed: number;
+    textPagesAnalyzed: number;
+    warnings: string[];
+    mappedCount: number;
+  } | null>(null);
+
   const configuredCount = Object.values(patterns).filter(p => p.trim() !== '').length;
+
+  const handleExtractFromPdf = async () => {
+    if (!ruleFile || extractingRules) return;
+    setExtractingRules(true);
+    setError(null);
+    setRuleSummary(null);
+    try {
+      const formData = new FormData();
+      formData.append('file', ruleFile);
+
+      const res = await fetch(`/api/legends/${legendId}/extract-tag-rules`, {
+        method: 'POST',
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error ?? `Gagal mengekstrak prosedur (${res.status})`);
+      }
+
+      const mappings = Array.isArray(data.mappings) ? data.mappings : [];
+      let appliedCount = 0;
+      setPatterns(prev => {
+        const next = { ...prev };
+        for (const m of mappings) {
+          if (!m?.symbolId || !m?.tagPattern) continue;
+          const hasExisting = Boolean(next[m.symbolId] && next[m.symbolId].trim() !== '');
+          if (applyOnlyEmpty && hasExisting) continue;
+          next[m.symbolId] = String(m.tagPattern).toUpperCase();
+          appliedCount++;
+        }
+        return next;
+      });
+
+      setRuleSummary({
+        standardName: data.summary?.standardName || ruleFile.name,
+        equipmentTagTemplate: data.summary?.equipmentTagTemplate || '{CODE}-###',
+        exampleTags: Array.isArray(data.summary?.exampleTags) ? data.summary.exampleTags : [],
+        notes: data.summary?.notes || null,
+        scannedPagesAnalyzed: Number(data.summary?.scannedPagesAnalyzed ?? 0),
+        textPagesAnalyzed: Number(data.summary?.textPagesAnalyzed ?? 0),
+        warnings: Array.isArray(data.summary?.warnings) ? data.summary.warnings : [],
+        mappedCount: appliedCount,
+      });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExtractingRules(false);
+    }
+  };
 
   const handleAutoSuggestAll = () => {
     setPatterns(prev => {
@@ -559,7 +626,22 @@ function TagPatternManagerModal({
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => setShowRuleUploader(v => !v)}
+              style={{
+                ...secondaryButtonStyle,
+                padding: '6px 12px',
+                fontSize: '12px',
+                borderColor: showRuleUploader ? 'var(--primary)' : 'var(--border)',
+                backgroundColor: showRuleUploader ? 'var(--primary-soft)' : undefined,
+                color: showRuleUploader ? 'var(--primary)' : 'var(--foreground)',
+              }}
+              title="Upload PDF standar/prosedur penamaan tag perusahaan untuk mengisi pola otomatis"
+            >
+              📄 Upload Prosedur Penamaan (PDF)
+            </button>
             <button
               type="button"
               onClick={handleAutoSuggestAll}
@@ -579,6 +661,82 @@ function TagPatternManagerModal({
           </div>
         </div>
 
+        {/* Upload Prosedur Penamaan PDF Panel */}
+        {showRuleUploader && (
+          <div style={{ padding: '14px 20px', backgroundColor: 'var(--surface-2, #F8FAFC)', borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+              <div>
+                <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--foreground)' }}>
+                  Ekstrak Pola Tag dari Dokumen Prosedur Perusahaan (PDF)
+                </div>
+                <div style={{ fontSize: '11.5px', color: 'var(--foreground-muted)' }}>
+                  Mendukung PDF teks maupun tabel scan lampiran kode. Hasil akan masuk ke preview tabel di bawah sebelum disimpan.
+                </div>
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--foreground)', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={applyOnlyEmpty}
+                  onChange={e => setApplyOnlyEmpty(e.target.checked)}
+                  disabled={extractingRules}
+                />
+                <span>Isi yang masih kosong saja</span>
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <input
+                type="file"
+                accept="application/pdf,.pdf"
+                disabled={extractingRules}
+                onChange={e => {
+                  setRuleFile(e.target.files?.[0] ?? null);
+                  setError(null);
+                }}
+                style={{ ...inputStyle, flex: 1, minWidth: '240px', padding: '6px 10px', fontSize: '12px' }}
+              />
+              <button
+                type="button"
+                onClick={handleExtractFromPdf}
+                disabled={!ruleFile || extractingRules}
+                style={{
+                  ...primaryButtonStyle,
+                  padding: '8px 16px',
+                  fontSize: '12px',
+                  opacity: !ruleFile || extractingRules ? 0.5 : 1,
+                  cursor: !ruleFile || extractingRules ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {extractingRules && <Spinner size={12} />}
+                {extractingRules ? 'Menganalisis PDF…' : 'Ekstrak & Terapkan ke Preview'}
+              </button>
+            </div>
+
+            {ruleSummary && (
+              <div style={{ padding: '10px 12px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--success, #10B981)', backgroundColor: 'var(--success-soft, #ECFDF5)', fontSize: '12px', color: 'var(--foreground)', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <div style={{ fontWeight: 600 }}>
+                  ✅ {ruleSummary.standardName} — {ruleSummary.mappedCount} simbol dipetakan
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', fontSize: '11.5px', color: 'var(--foreground-muted)' }}>
+                  <span>Template Terdeteksi: <code style={{ fontWeight: 700, color: 'var(--foreground)' }}>{ruleSummary.equipmentTagTemplate}</code></span>
+                  <span>Halaman dianalisis: {ruleSummary.textPagesAnalyzed} teks + {ruleSummary.scannedPagesAnalyzed} scan</span>
+                  {ruleSummary.exampleTags.length > 0 && (
+                    <span>Contoh: <code>{ruleSummary.exampleTags.slice(0, 4).join(', ')}</code></span>
+                  )}
+                </div>
+                {ruleSummary.notes && (
+                  <div style={{ fontSize: '11.5px', color: 'var(--foreground-muted)' }}>{ruleSummary.notes}</div>
+                )}
+                {ruleSummary.warnings.length > 0 && (
+                  <div style={{ fontSize: '11px', color: 'var(--warning, #B45309)', marginTop: '2px' }}>
+                    Catatan: {ruleSummary.warnings.slice(0, 3).join(' | ')}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Search */}
         <div style={{ padding: '8px 20px', borderBottom: '1px solid var(--border)' }}>
           <input
@@ -597,7 +755,7 @@ function TagPatternManagerModal({
                 <th style={{ ...thStyle, padding: '8px 6px' }}>Tipe Aset</th>
                 <th style={{ ...thStyle, padding: '8px 6px' }}>Nama Simbol</th>
                 <th style={{ ...thStyle, padding: '8px 6px' }}>Saran Standar</th>
-                <th style={{ ...thStyle, padding: '8px 6px', width: '180px' }}>Pola Tag (Prefix-###)</th>
+                <th style={{ ...thStyle, padding: '8px 6px', width: '220px' }}>Pola Tag (Dinamis)</th>
                 <th style={{ ...thStyle, padding: '8px 6px', textAlign: 'center' }}>Aksi Cepat</th>
               </tr>
             </thead>
@@ -702,6 +860,7 @@ export default function LegendDetailPage() {
   const [editingSymbolId, setEditingSymbolId] = useState<string | null>(null);
   const [deletingSymbolId, setDeletingSymbolId] = useState<string | null>(null);
   const [showPatternModal, setShowPatternModal] = useState(false);
+  const [openPatternUploader, setOpenPatternUploader] = useState(false);
 
   useEffect(() => {
     Promise.all([
@@ -796,13 +955,34 @@ export default function LegendDetailPage() {
           <span style={{ color: 'var(--foreground-subtle)', flexShrink: 0 }}>/</span>
           <h1 style={{ fontSize: '28px', fontWeight: '600', color: 'var(--foreground)', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{legend.name}</h1>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <button
             type="button"
-            onClick={() => setShowPatternModal(true)}
+            onClick={() => {
+              setOpenPatternUploader(false);
+              setShowPatternModal(true);
+            }}
             style={{ ...secondaryButtonStyle, flexShrink: 0, padding: '7px 14px', fontSize: '13px' }}
           >
             🏷️ Manage Tag Patterns
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setOpenPatternUploader(true);
+              setShowPatternModal(true);
+            }}
+            style={{
+              ...secondaryButtonStyle,
+              flexShrink: 0,
+              padding: '7px 14px',
+              fontSize: '13px',
+              borderColor: 'var(--primary)',
+              color: 'var(--primary)',
+            }}
+            title="Upload dokumen PDF prosedur penamaan tag perusahaan"
+          >
+            📄 Upload Prosedur Penamaan
           </button>
           <Link
             href={`/legends/${legendId}/review`}
@@ -965,7 +1145,11 @@ export default function LegendDetailPage() {
         <TagPatternManagerModal
           legendId={legendId}
           symbols={symbols}
-          onClose={() => setShowPatternModal(false)}
+          initialOpenRuleUploader={openPatternUploader}
+          onClose={() => {
+            setShowPatternModal(false);
+            setOpenPatternUploader(false);
+          }}
           onSaved={(updated) => setSymbols(updated)}
         />
       )}

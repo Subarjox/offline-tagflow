@@ -11,6 +11,8 @@ import {
   PencilSimple,
   FloppyDisk,
   FileXls,
+  FileText,
+  Tag,
   ArrowLeft,
   ArrowClockwise,
   Check,
@@ -101,6 +103,11 @@ function MdoContent() {
   const [loading, setLoading] = useState(false);
   const [enriching, setEnriching] = useState(false);
   const [approvingAll, setApprovingAll] = useState(false);
+  const [autoTagging, setAutoTagging] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfGateWarning, setPdfGateWarning] = useState(false);
+  const [showLegendSyncModal, setShowLegendSyncModal] = useState(false);
+  const [syncFieldPrefix, setSyncFieldPrefix] = useState('');
 
   // Filters & Search
   const [searchQuery, setSearchQuery] = useState('');
@@ -269,10 +276,95 @@ function MdoContent() {
     }
   };
 
-  // 6. Export MDO Excel (9 Columns Accenture Rule)
+  // 6. Export MDO Excel (10 Columns)
   const handleExport = () => {
     if (!documentId) return;
     window.location.href = `/api/documents/${documentId}/mdo/export`;
+  };
+
+  // 6b. Auto-Tag & Sync Legend Naming on Saved MDO Records
+  const handleRunAutoTag = async (
+    mode: 'empty_only' | 'regenerate_auto' | 'force_all' = 'empty_only',
+    fieldPrefix?: string
+  ) => {
+    if (!documentId || autoTagging) return;
+    setAutoTagging(true);
+    try {
+      const res = await fetch(`/api/documents/${documentId}/auto-tag`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          fieldPrefix: fieldPrefix?.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Gagal menjalankan sinkronisasi tag Legend');
+      }
+      await loadMdoRecords();
+      setPdfGateWarning(false);
+      setShowLegendSyncModal(false);
+      if (mode === 'empty_only') {
+        toast.success(
+          data.count > 0
+            ? `Berhasil mengisi ${data.count} tag aset kosong`
+            : 'Semua aset sudah memiliki tag'
+        );
+      } else {
+        toast.success(
+          `Sinkronisasi Legend selesai: ${data.count ?? 0} tag di-generate, ${data.mdoUpdatedCount ?? 0} baris MDO diperbarui`
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Auto-Tag gagal');
+    } finally {
+      setAutoTagging(false);
+    }
+  };
+
+  const handleAutoTagEmpty = () => handleRunAutoTag('empty_only');
+
+  // 6c. Export Tagged PDF (/FreeText annotations for DWARFTools)
+  const handleExportPdf = async () => {
+    if (!documentId || exportingPdf) return;
+    if (counts.untagged > 0) {
+      setPdfGateWarning(true);
+      toast.error(
+        `Export Tagged PDF diblokir: masih ada ${counts.untagged} aset tanpa tag. Jalankan Auto-Tag Aset Kosong dulu.`
+      );
+      return;
+    }
+
+    setExportingPdf(true);
+    try {
+      const res = await fetch(`/api/documents/${documentId}/mdo/export-pdf`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        if (errBody?.untaggedCount > 0) {
+          setPdfGateWarning(true);
+        }
+        throw new Error(errBody.error || `Export Tagged PDF gagal (${res.status})`);
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const baseName = activeDoc?.filename?.replace(/\.pdf$/i, '') || documentId;
+      a.download = `Tagged-${baseName}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success('Tagged PDF berhasil diunduh (siap untuk DWARFTools)');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Export Tagged PDF gagal');
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   // 7. Open Edit Modal
@@ -421,9 +513,17 @@ function MdoContent() {
     approved: records.filter((r) => r.approval_status === 'APPROVED').length,
     pending: records.filter((r) => r.approval_status === 'PENDING').length,
     rejected: records.filter((r) => r.approval_status === 'REJECTED').length,
+    untagged: records.filter(
+      (r) =>
+        r.approval_status !== 'REJECTED' &&
+        !(r.tag_no_proposed || r.asset_tag || '').trim()
+    ).length,
   };
 
   const activeDoc = documents.find((d) => d.id === documentId);
+  const isPdfDoc = Boolean(
+    activeDoc && (activeDoc.file_type === 'pdf' || activeDoc.filename.toLowerCase().endsWith('.pdf'))
+  );
 
   return (
     <>
@@ -542,6 +642,31 @@ function MdoContent() {
             <Sparkle size={14} weight="fill" />
             {enriching ? 'Analyzing Flow with AI…' : 'Analyze Process Flow & Build MDO'}
           </button>
+
+          {/* Sync / Re-apply Tag & Naming from Updated Legend */}
+          <button
+            type="button"
+            onClick={() => setShowLegendSyncModal(true)}
+            disabled={records.length === 0 || autoTagging || !documentId}
+            title="Perbarui tag & penamaan MDO yang sudah tersimpan agar mengikuti aturan tag Legend terbaru"
+            style={{
+              padding: '6px 12px',
+              borderRadius: 'var(--radius-sm)',
+              border: '1px solid var(--primary, #3451D1)',
+              background: 'var(--primary-soft, #EEF2FF)',
+              color: 'var(--primary, #3451D1)',
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: records.length === 0 || autoTagging ? 'not-allowed' : 'pointer',
+              opacity: records.length === 0 || autoTagging ? 0.5 : 1,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <Tag size={14} weight="bold" />
+            {autoTagging ? 'Menyinkronkan…' : 'Sync Tag dari Legend'}
+          </button>
         </div>
 
         {/* Right Header: Stats, Approve All, and Final Export */}
@@ -590,8 +715,87 @@ function MdoContent() {
             <FileXls size={15} weight="bold" />
             Export Asset Register (Excel)
           </button>
+
+          {isPdfDoc && (
+            <button
+              onClick={handleExportPdf}
+              disabled={records.length === 0 || exportingPdf}
+              title={
+                counts.untagged > 0
+                  ? `${counts.untagged} aset belum memiliki tag — klik Auto-Tag terlebih dahulu`
+                  : 'Unduh PDF P&ID bertag (/FreeText) yang siap masuk ke DWARFTools'
+              }
+              style={{
+                padding: '6px 14px',
+                borderRadius: 'var(--radius-sm)',
+                border: `1px solid ${counts.untagged > 0 ? '#d97706' : '#2563eb'}`,
+                background: counts.untagged > 0 ? '#fffbeb' : '#2563eb',
+                color: counts.untagged > 0 ? '#b45309' : '#fff',
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: records.length === 0 || exportingPdf ? 'not-allowed' : 'pointer',
+                opacity: records.length === 0 || exportingPdf ? 0.5 : 1,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                boxShadow: counts.untagged > 0 ? 'none' : '0 2px 4px rgba(37,99,235,0.2)',
+              }}
+            >
+              <FileText size={15} weight="bold" />
+              {exportingPdf ? 'Generating PDF…' : 'Export Tagged PDF'}
+            </button>
+          )}
         </div>
       </div>
+
+      {/* ── Gate Banner: Block Tagged PDF until untagged assets are tagged ─── */}
+      {isPdfDoc && counts.untagged > 0 && pdfGateWarning && (
+        <div
+          style={{
+            padding: '10px 14px',
+            borderRadius: 'var(--radius-sm)',
+            border: '1px solid #f59e0b',
+            background: '#fffbeb',
+            color: '#92400e',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 600 }}>
+            <Info size={16} weight="fill" style={{ color: '#d97706', flexShrink: 0 }} />
+            <span>
+              Export Tagged PDF ditahan: masih ada <strong>{counts.untagged}</strong> aset yang belum memiliki tag. Isi tag dulu sesuai aturan Legend + deteksi agar siap dibaca DWARFTools.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleAutoTagEmpty}
+            disabled={autoTagging}
+            style={{
+              padding: '6px 14px',
+              borderRadius: 'var(--radius-sm)',
+              border: 'none',
+              background: '#7c3aed',
+              color: '#fff',
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: autoTagging ? 'not-allowed' : 'pointer',
+              opacity: autoTagging ? 0.6 : 1,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              flexShrink: 0,
+            }}
+          >
+            <Tag size={14} weight="bold" />
+            {autoTagging ? 'Mengisi Tag…' : `Auto-Tag Aset Kosong (${counts.untagged})`}
+          </button>
+        </div>
+      )}
 
       {/* ── Subheader / Filter Bar ──────────────────────────────────────── */}
       <div
@@ -1247,6 +1451,106 @@ function MdoContent() {
                   {editSaving ? 'Saving…' : 'Save Changes'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* ── Sync Tag & Penamaan dari Legend Modal ───────────────────────── */}
+      {showLegendSyncModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.5)',
+            zIndex: 60,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !autoTagging) setShowLegendSyncModal(false);
+          }}
+        >
+          <div style={{ ...cardStyle, padding: 20, width: 460, maxWidth: '100%', boxShadow: '0 20px 40px rgba(0,0,0,0.3)', display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: 'var(--foreground)' }}>
+                🏷️ Sync Tag &amp; Penamaan dari Legend
+              </h2>
+              <button
+                type="button"
+                disabled={autoTagging}
+                onClick={() => setShowLegendSyncModal(false)}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 18, color: 'var(--foreground-muted)' }}
+              >
+                &times;
+              </button>
+            </div>
+            <p style={{ fontSize: 12.5, color: 'var(--foreground-muted)', margin: 0, lineHeight: 1.5 }}>
+              Terapkan aturan <code>tag_pattern</code> dan nama simbol terbaru dari Legend ke daftar MDO yang sudah tersimpan (<code>{records.length}</code> baris).
+            </p>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--foreground-muted)', textTransform: 'uppercase' }}>
+                Field / Unit Prefix (Opsional — untuk pola {'{FIELD}'})
+              </span>
+              <input
+                type="text"
+                value={syncFieldPrefix}
+                onChange={(e) => setSyncFieldPrefix(e.target.value.toUpperCase())}
+                placeholder="Kosongkan untuk deteksi otomatis dari P&ID (atau cth: PBM)"
+                disabled={autoTagging}
+                style={{ padding: '7px 10px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--foreground)', fontSize: 13 }}
+              />
+            </label>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+              <button
+                type="button"
+                disabled={autoTagging}
+                onClick={() => handleRunAutoTag('regenerate_auto', syncFieldPrefix)}
+                style={{
+                  padding: '9px 14px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: 'none',
+                  background: 'var(--primary, #3451D1)',
+                  color: '#fff',
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: autoTagging ? 'not-allowed' : 'pointer',
+                  textAlign: 'left',
+                }}
+              >
+                <div>1. Update Aset Kosong &amp; Auto-Tag Lama (Disarankan)</div>
+                <div style={{ fontSize: 11, fontWeight: 400, opacity: 0.9, marginTop: 2 }}>
+                  Mempertahankan tag asli hasil baca P&amp;ID, dan mengganti tag hasil Auto-Tag lama dengan pola Legend terbaru.
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={autoTagging}
+                onClick={() => {
+                  if (!confirm('Timpa SEMUA tag MDO yang sudah ada (termasuk tag hasil baca P&ID) mengikuti pola Legend terbaru?')) return;
+                  void handleRunAutoTag('force_all', syncFieldPrefix);
+                }}
+                style={{
+                  padding: '9px 14px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: '1px solid #d97706',
+                  background: '#fffbeb',
+                  color: '#92400e',
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: autoTagging ? 'not-allowed' : 'pointer',
+                  textAlign: 'left',
+                }}
+              >
+                <div>2. Timpa Semua Tag MDO (Force All)</div>
+                <div style={{ fontSize: 11, fontWeight: 400, opacity: 0.9, marginTop: 2 }}>
+                  Mengubah seluruh tag yang sudah tersimpan di MDO agar seragam mengikuti pola Legend yang baru diupload.
+                </div>
+              </button>
             </div>
           </div>
         </div>

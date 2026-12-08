@@ -27,25 +27,46 @@ export const LegendSchema = z.object({
 export type LegendSymbolInput = z.infer<typeof LegendSymbolSchema>;
 export type LegendInput = z.infer<typeof LegendSchema>;
 
-// ─── Tag pattern validation (Phase 1: cegah pattern salah ketik masuk DB) ────
-// Format valid: PREFIX-### / PREFIX-*** dengan PREFIX 1-6 huruf, contoh:
-//   P-###, V-###, FIC-###, PSV-###, XV-***, E-###
+// ─── Tag pattern validation ─────────────────────────────────────────────────
+// Format valid bersifat dinamis mengikuti standar perusahaan:
+//   - Klasik: P-###, V-###, FIC-###, PSV, XV-***
+//   - Multi-segmen / prefix tetap: 10-GTV-###, 30756-PT-####
+//   - Dengan placeholder & suffix: {FIELD}-VLV-####/00, {UNIT}-{CODE}-###, VLV-####/00
 // Mengembalikan null jika valid, atau pesan error jika tidak valid.
-// null/empty pattern diizinkan (simbol tanpa tag) → return null.
 export function validateTagPattern(pattern: string | null | undefined): string | null {
   if (pattern == null || String(pattern).trim() === '') return null;
   const p = String(pattern).trim().toUpperCase();
   if (p.length > 60) return 'Tag pattern too long (max 60 chars)';
-  
+
   // Reject regex syntax (AI sometimes returns regex instead of tag pattern)
-  // e.g. "^(FI|PT|TT)-[0-9]+$" or "(CV|FCV|FV)-?\\s*[a-z]?"
-  if (p.includes('|') || p.includes('^') || p.includes('$') || p.includes('\\') || p.includes('(') || p.includes(')')) {
-    return 'Invalid tag pattern — do not use regex syntax. Use simple format like P-###, FIC-###';
+  if (
+    p.includes('|') ||
+    p.includes('^') ||
+    p.includes('$') ||
+    p.includes('\\') ||
+    p.includes('(') ||
+    p.includes(')') ||
+    p.includes('[') ||
+    p.includes(']') ||
+    p.includes('+') ||
+    p.includes('?')
+  ) {
+    return 'Invalid tag pattern — do not use regex syntax. Use format like P-###, 10-GTV-###, or {FIELD}-VLV-####/00';
   }
-  
-  // Pola: 1-6 huruf, opsional dash dan 1-6 digit/wildcard (#/*/digit)
-  if (!/^[A-Z]{1,6}(-[\#\*\d]{1,6}[A-Z]{0,2})?$/.test(p)) {
-    return 'Invalid tag pattern — expected format like P-###, FIC-###, XV-*** or prefix like PSV, P';
+
+  if (/\s/.test(p)) {
+    return 'Invalid tag pattern — spaces are not allowed inside a tag pattern';
   }
+
+  // Verify well-formed {TOKEN} placeholders (alphanumeric/underscore only)
+  const strippedPlaceholders = p.replace(/\{[A-Z0-9_]{1,20}\}/g, 'TOK');
+  if (strippedPlaceholders.includes('{') || strippedPlaceholders.includes('}')) {
+    return 'Invalid tag pattern — malformed placeholder braces (use e.g. {FIELD})';
+  }
+
+  if (!/^[A-Z0-9][A-Z0-9\-_\/\#\*]*$/.test(strippedPlaceholders) || !/[A-Z]/.test(strippedPlaceholders)) {
+    return 'Invalid tag pattern — use format like P-###, FIC-####, {FIELD}-VLV-####/00';
+  }
+
   return null;
 }
